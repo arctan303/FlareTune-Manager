@@ -1,0 +1,24 @@
+{
+  "name": "flaretune-manager",
+  "version": "1.1.0",
+  "description": "Cross-platform local management companion for FlareTune instances (multi-source catalog, batch ingest, D1 backup/upgrade, Worker management).",
+  "type": "module",
+  "license": "MIT",
+  "bin": {
+    "flaretune-manager": "./cli.mjs"
+  },
+  "scripts": {
+    "start": "node cli.mjs start",
+    "dev": "node cli.mjs start --no-open",
+    "test": "node --test *.test.mjs"
+  },
+  "engines": {
+    "node": "^22.18.0 || >=24.11.0"
+  },
+  "dependencies": {
+    "@aws-sdk/client-s3": "^3.1141.0",
+    "@aws-sdk/lib-storage": "^3.1141.0",
+    "just-secrets": "^0.0.2",
+    "music-metadata": "^11.16.0"
+  }
+}

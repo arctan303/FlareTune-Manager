@@ -1,0 +1,340 @@
+import { targetUrl } from './core.mjs';
+
+export class RemoteInstanceError extends Error {
+  constructor(message, { status = 0, code = 'REMOTE_ERROR', body = null } = {}) {
+    super(message);
+    this.upstreamStatus = status;
+    this.code = code;
+    this.body = body;
+  }
+}
+
+function extractCookies(response) {
+  if (typeof response.headers.getSetCookie === 'function') {
+    return response.headers.getSetCookie();
+  }
+  const single = response.headers.get('set-cookie');
+  return single ? [single] : [];
+}
+
+export class RemoteInstance {
+  constructor(baseUrl, fetchImpl = fetch) {
+    this.base = targetUrl(baseUrl);
+    this.fetch = fetchImpl;
+    this.cookies = new Map();
+    this.csrfToken = '';
+    this.account = null;
+  }
+
+  cookieHeader() {
+    return [...this.cookies.entries()].map(([key, value]) => `${key}=${value}`).join('; ');
+  }
+
+  captureCookies(response) {
+    for (const raw of extractCookies(response)) {
+      const [pair] = String(raw || '').split(';');
+      const eq = pair.indexOf('=');
+      if (eq < 1) continue;
+      const key = pair.slice(0, eq).trim();
+      const value = pair.slice(eq + 1).trim();
+      if (!value || /max-age=0/iu.test(raw)) this.cookies.delete(key);
+      else this.cookies.set(key, value);
+    }
+  }
+
+  async request(path, options = {}) {
+    const method = (options.method || 'GET').toUpperCase();
+    const isMutation = !['GET', 'HEAD'].includes(method);
+    const headers = {
+      Accept: 'application/json',
+      ...(options.headers || {}),
+    };
+    const cookie = this.cookieHeader();
+    if (cookie) headers.Cookie = cookie;
+    if (isMutation) {
+      headers.Origin = this.base;
+      headers['X-Requested-With'] = 'FlareTune';
+      if (this.csrfToken) headers['X-CSRF-Token'] = this.csrfToken;
+    }
+    if (this.account?.accountId) {
+      headers['X-FlareTune-Expected-Account'] = this.account.accountId;
+    }
+    const response = await this.fetch(`${this.base}${path}`, {
+      ...options,
+      method,
+      headers,
+      redirect: 'manual',
+    });
+    this.captureCookies(response);
+    return response;
+  }
+
+  async json(path, options = {}) {
+    const response = await this.request(path, options);
+    const text = await response.text();
+    let parsed = null;
+    try { parsed = text ? JSON.parse(text) : null; }
+    catch { /* non-JSON upstream error */ }
+    if (!response.ok || parsed?.ok === false) {
+      const message = parsed?.message || parsed?.error || `远端实例返回 HTTP ${response.status}`;
+      throw new RemoteInstanceError(message, {
+        status: response.status,
+        code: parsed?.error || `HTTP_${response.status}`,
+        body: parsed,
+      });
+    }
+    return parsed?.data !== undefined ? parsed.data : parsed;
+  }
+
+  async status() {
+    return this.json('/api/instance/status');
+  }
+
+  async health() {
+    return this.json('/api/health');
+  }
+
+  async verifySetup(setupSecret) {
+    return this.json('/api/auth/verify-setup', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ setupSecret }),
+    });
+  }
+
+  async claimInstance(proof, { username, password }) {
+    return this.json('/api/auth/setup', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ proof, username, password }),
+    });
+  }
+
+  async login(username, password) {
+    const data = await this.json('/api/auth/login', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ username, password }),
+    });
+    if (data.mustChangePassword) {
+      throw new RemoteInstanceError('该管理员账号需要先在实例网页完成强制改密。', { status: 403, code: 'MUST_CHANGE_PASSWORD' });
+    }
+    if (!data.authenticated || data.user?.role !== 'admin') {
+      throw new RemoteInstanceError('需要管理员角色账号才能连接 FlareTune Manager。', { status: 403, code: 'FORBIDDEN' });
+    }
+    this.csrfToken = data.csrfToken || '';
+    this.account = data.user;
+    return this.account;
+  }
+
+  async refreshSession() {
+    const data = await this.json('/api/auth/session');
+    if (data.authenticated) {
+      this.csrfToken = data.csrfToken || this.csrfToken;
+      this.account = data.user || this.account;
+    }
+    return data;
+  }
+
+  async logout() {
+    if (!this.account) return;
+    await this.request('/api/auth/logout', { method: 'POST' }).catch(() => {});
+    this.cookies.clear();
+    this.csrfToken = '';
+    this.account = null;
+  }
+
+  async listExtensions() {
+    return this.json('/api/admin/extensions');
+  }
+
+  async listTracks({ source = 'all', q = '', cursor = '', limit = 50, includeTotal = true, missingLoudness = false } = {}) {
+    const params = new URLSearchParams();
+    if (missingLoudness) {
+      params.set('missingLoudness', '1');
+    } else if (source) {
+      params.set('source', source);
+    }
+    if (q) params.set('q', q);
+    if (cursor) params.set('cursor', cursor);
+    if (limit) params.set('limit', String(limit));
+    if (includeTotal) params.set('includeTotal', '1');
+    return this.json(`/api/admin/catalog/tracks?${params.toString()}`);
+  }
+
+  async listAllTracks({ source = 'all', q = '', maxPages = 100 } = {}) {
+    const tracks = [];
+    let cursor = '';
+    let total = null;
+    for (let page = 0; page < maxPages; page += 1) {
+      const result = await this.listTracks({ source, q, cursor, limit: 100, includeTotal: page === 0 });
+      if (page === 0 && typeof result.total === 'number') total = result.total;
+      tracks.push(...(result.tracks || []));
+      if (!result.nextCursor) break;
+      cursor = result.nextCursor;
+    }
+    return { tracks, total: total ?? tracks.length };
+  }
+
+  async getTrack(id) {
+    return this.json(`/api/admin/catalog/tracks/${encodeURIComponent(id)}`);
+  }
+
+  async createLocalTrack(payload) {
+    return this.json('/api/admin/catalog/tracks', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
+  }
+
+  async updateTrack(id, payload) {
+    return this.json(`/api/admin/catalog/tracks/${encodeURIComponent(id)}`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
+  }
+
+  async deleteTrack(id, payload = {}) {
+    return this.json(`/api/admin/catalog/tracks/${encodeURIComponent(id)}`, {
+      method: 'DELETE',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ confirmDelete: true, expectedUpdatedAt: payload.expectedUpdatedAt }),
+    });
+  }
+
+  async listArtists({ source = 'all', q = '', offset = 0, limit = 50 } = {}) {
+    const params = new URLSearchParams({ source, offset: String(offset), limit: String(limit) });
+    if (q) params.set('q', q);
+    return this.json(`/api/admin/catalog/artists?${params.toString()}`);
+  }
+
+  async getArtist(id) {
+    return this.json(`/api/admin/catalog/artists/${encodeURIComponent(id)}`);
+  }
+
+  async getArtistPublic(id) {
+    return this.json(`/api/artists/${encodeURIComponent(id)}`);
+  }
+
+  async autoArtistPhoto(id) {
+    return this.json(`/api/artists/${encodeURIComponent(id)}/photos/automatic`, { method: 'POST' });
+  }
+
+  async uploadArtistPhoto(id, { contentType, length, body, expectedRevision = 0 }) {
+    const query = Number.isFinite(Number(expectedRevision)) ? `?expectedRevision=${Number(expectedRevision)}` : '';
+    return this.json(`/api/artists/${encodeURIComponent(id)}/photos/upload${query}`, {
+      method: 'PUT',
+      headers: {
+        'Content-Type': contentType,
+        'Content-Length': String(length),
+      },
+      body,
+      duplex: 'half',
+    });
+  }
+
+  async getAlbumPublic(id) {
+    return this.json(`/api/albums/${encodeURIComponent(id)}`);
+  }
+
+  async createArtist(payload) {
+    return this.json('/api/admin/catalog/artists', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
+  }
+
+  async updateArtist(id, payload) {
+    return this.json(`/api/admin/catalog/artists/${encodeURIComponent(id)}`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
+  }
+
+  async listAlbums({ source = 'all', q = '', artistId = '', offset = 0, limit = 50 } = {}) {
+    const params = new URLSearchParams({ source, offset: String(offset), limit: String(limit) });
+    if (q) params.set('q', q);
+    if (artistId) params.set('artistId', artistId);
+    return this.json(`/api/admin/catalog/albums?${params.toString()}`);
+  }
+
+  async createAlbum(payload) {
+    return this.json('/api/admin/catalog/albums', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
+  }
+
+  async updateAlbum(id, payload) {
+    return this.json(`/api/admin/catalog/albums/${encodeURIComponent(id)}`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
+  }
+
+  async listArtistLinks({ q = '' } = {}) {
+    const query = q ? `?q=${encodeURIComponent(q)}` : '';
+    return this.json(`/api/artists/links${query}`);
+  }
+
+  async updateArtistLink({ artistId, canonicalArtistId, expectedRevision }) {
+    return this.json('/api/artists/links', {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ artistId, canonicalArtistId, expectedRevision }),
+    });
+  }
+
+  async updateTrackLoudness(id, { trackGainDb, trackPeak, expectedRecordingVersion }) {
+    return this.json(`/api/admin/catalog/tracks/${encodeURIComponent(id)}/loudness`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ trackGainDb, trackPeak, expectedRecordingVersion }),
+    });
+  }
+
+  async reconcileCatalog({ after = '', limit = 6, recoverSource = false } = {}) {
+    return this.json('/api/admin/catalog/reconcile', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ after, limit, recoverSource }),
+    });
+  }
+
+  async uploadMediaWorker(kind, mediaId, extension, contentType, length, body, signal) {
+    return this.json(`/api/admin/catalog/media/${kind}/${mediaId}.${extension}`, {
+      method: 'PUT',
+      headers: {
+        'Content-Type': contentType,
+        'Content-Length': String(length),
+        'X-FlareTune-Media-Size': String(length),
+      },
+      body,
+      duplex: 'half',
+      signal,
+    });
+  }
+
+  async streamTrackMedia(id, range) {
+    return this.request(`/media/tracks/${encodeURIComponent(id)}`, {
+      method: 'GET',
+      headers: {
+        Accept: '*/*',
+        ...(range ? { Range: range } : {}),
+      },
+    });
+  }
+
+  async fetchCover(path) {
+    if (!String(path || '').startsWith('/media/')) {
+      throw new RemoteInstanceError('封面路径无效。', { status: 400 });
+    }
+    return this.request(path, { method: 'GET', headers: { Accept: 'image/*,*/*' } });
+  }
+}
