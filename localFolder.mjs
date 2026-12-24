@@ -29,7 +29,7 @@ export class LocalFolder {
     this.root = '';
   }
 
-  async scan(input) {
+  async scan(input, { folderLangEnabled = false, folderLangMap = null } = {}) {
     this.invalidate();
     const generation = this.generation;
     const trimmed = String(input || '').trim();
@@ -89,7 +89,7 @@ export class LocalFolder {
           title: String(common.title || stem).trim(),
           artist: formatIngestArtist(common),
           album: String(common.album || '').trim(),
-          language: folderLanguage(displayPath) || '',
+          language: folderLangEnabled ? (folderLanguage(displayPath, folderLangMap) || '') : '',
           year: Number.isInteger(common.year) ? common.year : null,
           trackNumber: Number.isInteger(common.track?.no) ? common.track.no : null,
           discNumber: Number.isInteger(common.disk?.no) ? common.disk.no : null,

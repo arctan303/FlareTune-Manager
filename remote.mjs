@@ -94,22 +94,6 @@ export class RemoteInstance {
     return this.json('/api/health');
   }
 
-  async verifySetup(setupSecret) {
-    return this.json('/api/auth/verify-setup', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ setupSecret }),
-    });
-  }
-
-  async claimInstance(proof, { username, password }) {
-    return this.json('/api/auth/setup', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ proof, username, password }),
-    });
-  }
-
   async login(username, password) {
     const data = await this.json('/api/auth/login', {
       method: 'POST',
@@ -148,6 +132,10 @@ export class RemoteInstance {
     return this.json('/api/admin/extensions');
   }
 
+  async listSources() {
+    return this.json('/api/sources');
+  }
+
   async listTracks({ source = 'all', q = '', cursor = '', limit = 50, includeTotal = true, missingLoudness = false } = {}) {
     const params = new URLSearchParams();
     if (missingLoudness) {
@@ -162,12 +150,12 @@ export class RemoteInstance {
     return this.json(`/api/admin/catalog/tracks?${params.toString()}`);
   }
 
-  async listAllTracks({ source = 'all', q = '', maxPages = 100 } = {}) {
+  async listAllTracks({ source = 'all', q = '', missingLoudness = false, maxPages = 100 } = {}) {
     const tracks = [];
     let cursor = '';
     let total = null;
     for (let page = 0; page < maxPages; page += 1) {
-      const result = await this.listTracks({ source, q, cursor, limit: 100, includeTotal: page === 0 });
+      const result = await this.listTracks({ source, q, cursor, limit: 100, includeTotal: page === 0, missingLoudness });
       if (page === 0 && typeof result.total === 'number') total = result.total;
       tracks.push(...(result.tracks || []));
       if (!result.nextCursor) break;
@@ -237,6 +225,10 @@ export class RemoteInstance {
 
   async getAlbumPublic(id) {
     return this.json(`/api/albums/${encodeURIComponent(id)}`);
+  }
+
+  async getTrackPublic(id) {
+    return this.json(`/api/tracks/${encodeURIComponent(id)}`);
   }
 
   async createArtist(payload) {
@@ -336,5 +328,57 @@ export class RemoteInstance {
       throw new RemoteInstanceError('封面路径无效。', { status: 400 });
     }
     return this.request(path, { method: 'GET', headers: { Accept: 'image/*,*/*' } });
+  }
+
+  async getLyricWorkspace(trackId) {
+    return this.json(`/api/tracks/${encodeURIComponent(trackId)}/lyrics/workspace`);
+  }
+
+  async rescrapeTrackLyrics(trackId, body = {}) {
+    return this.json(`/api/tracks/${encodeURIComponent(trackId)}/lyrics/rescrape`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body),
+    });
+  }
+
+  async listLyricCandidates(trackId, body = {}) {
+    return this.json(`/api/tracks/${encodeURIComponent(trackId)}/lyrics/candidates`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body),
+    });
+  }
+
+  async applyLyricCandidate(trackId, body) {
+    return this.json(`/api/tracks/${encodeURIComponent(trackId)}/lyrics/candidates/apply`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body),
+    });
+  }
+
+  async previewTrackLyrics(trackId, body) {
+    return this.json(`/api/tracks/${encodeURIComponent(trackId)}/lyrics/preview`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body),
+    });
+  }
+
+  async saveTrackLyrics(trackId, body) {
+    return this.json(`/api/tracks/${encodeURIComponent(trackId)}/lyrics`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body),
+    });
+  }
+
+  async translateTrackLyricsRemote(trackId, body = {}) {
+    return this.json(`/api/tracks/${encodeURIComponent(trackId)}/lyrics/translate`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body),
+    });
   }
 }

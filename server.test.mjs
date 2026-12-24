@@ -63,10 +63,21 @@ function createMockFetch() {
       }
       if (url.pathname.endsWith('/d1/database/d1-uuid-1234/query')) {
         const body = JSON.parse(init.body || '{}');
-        if (body.sql.includes('media_ref')) {
+        if (body.sql.includes('FROM tracks')) {
           return Response.json({
             success: true,
-            result: [{ results: [{ id: 'trk_loc_001', title: 'Local Song', media_ref: 'audio/aaaa1111bbbb2222.mp3' }] }],
+            result: [{
+              results: [
+                { id: 'trk_loc_001', source: 'local', title: 'Local Song', media_ref: 'audio/aaaa1111bbbb2222.mp3', cover_ref: null, metadata_json: '{}' },
+                { id: 'trk_youtube_abcdefghijk', source: 'youtube', title: 'YT Song', media_ref: null, cover_ref: 'cover/ytcover11112222.jpg', metadata_json: '{}' },
+              ],
+            }],
+          });
+        }
+        if (body.sql.includes('FROM albums')) {
+          return Response.json({
+            success: true,
+            result: [{ results: [{ id: 'alb_youtube_1', cover_ref: 'cover/ytalbum33334444.jpg', metadata_json: '{}' }] }],
           });
         }
         return Response.json({ success: true, result: [{ results: [] }] });
@@ -76,6 +87,8 @@ function createMockFetch() {
           success: true,
           result: [
             { key: 'media/audio/aaaa1111bbbb2222.mp3', size: 1024 },
+            { key: 'media/cover/ytcover11112222.jpg', size: 512 },
+            { key: 'media/cover/ytalbum33334444.jpg', size: 512 },
             { key: 'media/audio/orphan9999888877.mp3', size: 2048 },
           ],
           result_info: { is_truncated: false },
@@ -318,8 +331,11 @@ test('Manager server supports multi-source catalog, audio preview, local scan, D
     assert.equal(audit.data.orphans.length, 1);
     assert.equal(audit.data.orphans[0].key, 'media/audio/orphan9999888877.mp3');
 
-    const cleaned = await post('/api/ops/audit/delete-orphans', { keys: ['media/audio/orphan9999888877.mp3'] });
+    const cleaned = await post('/api/ops/audit/delete-orphans', {
+      keys: ['media/audio/orphan9999888877.mp3', 'media/cover/ytcover11112222.jpg'],
+    });
     assert.equal(cleaned.data.deleted, 1);
+    assert.equal(cleaned.data.failed, 1);
     assert.deepEqual(deletedR2, ['media/audio/orphan9999888877.mp3']);
 
     const rb = await post('/api/ops/worker/rollback', { versionId: 'ver-prev-001' });

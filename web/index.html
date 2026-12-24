@@ -72,27 +72,29 @@
             <div class="nav-group-title">曲库</div>
             <button type="button" class="nav-item active" data-view="catalog">曲库管理</button>
             <button type="button" class="nav-item" data-view="ingest">批量入库</button>
-            <button type="button" class="nav-item" data-view="loudness">响度补算</button>
           </div>
           <div class="nav-group">
             <div class="nav-group-title">维护</div>
-            <button type="button" class="nav-item" data-view="backups">数据库备份</button>
-            <button type="button" class="nav-item" data-view="db-upgrade">数据库升级</button>
+            <button type="button" class="nav-item" data-view="db">数据库维护</button>
             <button type="button" class="nav-item" data-view="worker">Worker 升级</button>
-          </div>
-          <div class="nav-group">
-            <div class="nav-group-title">系统</div>
-            <button type="button" class="nav-item" data-view="audit">一致性巡检</button>
-            <button type="button" class="nav-item" data-view="health">健康与额度</button>
-            <button type="button" class="nav-item nav-with-badge" data-view="tasks">
-              <span>任务队列</span>
-              <span id="tasks-badge" class="badge hidden">0</span>
-            </button>
-            <button type="button" class="nav-item" data-view="settings">设置</button>
+            <button type="button" class="nav-item" data-view="audit">巡检与状态</button>
           </div>
         </nav>
 
-        <!-- Bottom-left Instance Switcher (Server Web account position) -->
+        <!-- Dedicated Task Queue Status Dock above footer -->
+        <button type="button" id="sidebar-tasks-card" class="task-dock" title="打开后台任务队列">
+          <div class="task-dock-top">
+            <span class="task-dock-dot" id="task-dock-dot"></span>
+            <span class="task-dock-title" id="task-dock-title">任务队列</span>
+            <span class="task-dock-count" id="task-dock-count">空闲</span>
+          </div>
+          <div class="task-dock-sub" id="task-dock-sub">暂无后台任务</div>
+          <div class="task-dock-track hidden" id="task-dock-track">
+            <div class="task-dock-fill" id="task-dock-fill" style="width:0%"></div>
+          </div>
+        </button>
+
+        <!-- Bottom-left Instance Switcher + Settings Icon -->
         <div class="sidebar-footer">
           <div id="switcher-popover" class="switcher-popover hidden" role="menu"></div>
           <button type="button" id="instance-switcher-btn" class="account-switcher" aria-haspopup="menu" aria-expanded="false">
@@ -106,7 +108,12 @@
             </span>
             <span class="chevron">▴</span>
           </button>
-          <button type="button" id="theme-toggle-btn" class="icon-btn" title="切换明暗主题" aria-label="切换明暗主题">◐</button>
+          <button type="button" id="settings-shortcut-btn" class="icon-btn" title="设置" aria-label="设置">
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <circle cx="12" cy="12" r="3"/>
+              <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33h.01a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51h.01a1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82v.01a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/>
+            </svg>
+          </button>
         </div>
       </aside>
 

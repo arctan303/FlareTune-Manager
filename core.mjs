@@ -26,9 +26,30 @@ export const LANGUAGES = Object.freeze([
   { value: 'en', label: '英语' },
   { value: 'ja', label: '日语' },
   { value: 'ko', label: '韩语' },
-  { value: 'yue', label: '粤语' },
+  { value: 'instrumental', label: '纯音乐' },
   { value: 'other', label: '其他' },
 ]);
+
+export const DEFAULT_FOLDER_LANG_MAP = Object.freeze({
+  zh: 'zh',
+  cn: 'zh',
+  中文: 'zh',
+  华语: 'zh',
+  en: 'en',
+  英语: 'en',
+  欧美: 'en',
+  ja: 'ja',
+  jp: 'ja',
+  日语: 'ja',
+  ko: 'ko',
+  kr: 'ko',
+  韩语: 'ko',
+  instrumental: 'instrumental',
+  纯音乐: 'instrumental',
+  bgm: 'instrumental',
+  other: 'other',
+  其他: 'other',
+});
 
 export function targetUrl(value) {
   const raw = String(value || '').trim();
@@ -82,11 +103,13 @@ export function randomMediaId() {
   return randomBytes(8).toString('hex');
 }
 
-export function folderLanguage(relativePath, mappings = {}) {
+export function folderLanguage(relativePath, mappings = DEFAULT_FOLDER_LANG_MAP) {
+  if (!mappings || typeof mappings !== 'object') return '';
   const parts = String(relativePath || '').replaceAll('\\', '/').split('/');
   if (parts.length < 3) return '';
-  const code = parts[1].toLowerCase();
-  return mappings[code] ?? ({ zh: 'zh', en: 'en', jp: 'ja', ja: 'ja', ko: 'ko', yue: 'yue' }[code] || '');
+  const raw = parts[1].trim();
+  const lower = raw.toLowerCase();
+  return mappings[raw] || mappings[lower] || '';
 }
 
 export function formatIngestArtist(common = {}) {

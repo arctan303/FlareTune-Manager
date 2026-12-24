@@ -1,18 +1,16 @@
-import { LANG_OPTIONS, api, apiUpload, coverSrc, esc, formatBytes, formatDuration, sourceLabel, toast } from './api.js';
+import {
+  LANG_OPTIONS, api, apiUpload, availabilityLabel, coverSrc, coverThumbHtml, esc,
+  formatDuration, langLabel, sourceBadgeHtml, toast,
+} from './api.js';
+import { openAiLanguageTaggerDialog } from './ai-tagger.js';
 import { createEntityCatalogViews } from './catalog-entities.js';
+import { createLyricsCatalogView } from './catalog-lyrics.js';
 import { mountCoverField, mountMultiArtistPicker, mountSingleEntityPicker } from './catalog-pickers.js';
+import { createIngestView } from './ingest.js';
 
 function langSelectHtml(name, selected = '', includeKeep = false) {
   const opts = includeKeep ? [['__keep__', '保持原值'], ...LANG_OPTIONS] : LANG_OPTIONS;
   return `<select name="${name}">${opts.map(([v, l]) => `<option value="${esc(v)}"${v === selected ? ' selected' : ''}>${esc(l)}</option>`).join('')}</select>`;
-}
-
-function coverThumbHtml({ src, id, attr, title = '双击封面试听' }) {
-  return `
-    <span class="cover-play-wrap" ${attr}="${esc(id)}" title="${esc(title)}">
-      ${src ? `<img src="${esc(src)}" loading="lazy" referrerpolicy="no-referrer" alt="" />` : '<span style="font-size:14px">♪</span>'}
-      <span class="cover-play-overlay">▶</span>
-    </span>`;
 }
 
 function extractInitialArtists(track) {
@@ -37,12 +35,14 @@ export function createCatalogController(app) {
     catalogTab: 'tracks',
     source: 'all',
     q: '',
+    language: '',
     missingLoudnessOnly: false,
     pageSize: 50,
     pageIndex: 0,
     cursorHistory: [''],
     nextCursor: null,
     tracks: [],
+    tracksLoaded: false,
     total: 0,
     allTotal: null,
     selectedIds: new Set(),
@@ -53,19 +53,48 @@ export function createCatalogController(app) {
     ingestPage: 0,
     ingestPageSize: 50,
     selectedLocalIds: new Set(),
-    ffmpeg: { available: false, version: '' },
+    ffmpeg: { checked: false, available: false, version: '' },
   };
+
+  async function ensureFfmpeg() {
+    if (state.ffmpeg.checked) return state.ffmpeg;
+    try {
+      const res = await api('/api/loudness/check');
+      state.ffmpeg = { checked: true, available: Boolean(res.available), version: res.version || '' };
+    } catch {
+      state.ffmpeg = { checked: true, available: false, version: '' };
+    }
+    return state.ffmpeg;
+  }
+
+  function getSources() {
+    const list = app.getState().sources || [];
+    if (list.length) return list;
+    return [
+      { id: 'local', label: '本地源', enabled: true },
+      { id: 'youtube', label: 'YouTube Music', enabled: true },
+    ];
+  }
+
+  function buildExportHref() {
+    const params = new URLSearchParams({ source: state.source || 'all', format: 'csv' });
+    if (state.q.trim()) params.set('q', state.q.trim());
+    if (state.language) params.set('language', state.language);
+    if (state.missingLoudnessOnly) params.set('missingLoudness', '1');
+    return `/api/catalog/export?${params.toString()}`;
+  }
 
   function renderCatalogTabs(activeTab, rightActionsHtml = '') {
     return `
       <div class="page-header">
         <h1>曲库管理</h1>
-        <div style="display:flex;gap:8px;flex-wrap:wrap">${rightActionsHtml}</div>
+        <div class="row-actions">${rightActionsHtml}</div>
       </div>
       <div class="page-tabs" role="tablist">
         <button type="button" class="page-tab ${activeTab === 'tracks' ? 'active' : ''}" data-ctab="tracks">歌曲</button>
         <button type="button" class="page-tab ${activeTab === 'artists' ? 'active' : ''}" data-ctab="artists">歌手</button>
         <button type="button" class="page-tab ${activeTab === 'albums' ? 'active' : ''}" data-ctab="albums">专辑</button>
+        <button type="button" class="page-tab ${activeTab === 'lyrics' ? 'active' : ''}" data-ctab="lyrics">歌词</button>
       </div>
     `;
   }
@@ -81,15 +110,21 @@ export function createCatalogController(app) {
     return renderCatalogTabs(active, right);
   });
 
-  async function switchCatalogTab(tab) {
+  const lyricsView = createLyricsCatalogView(app, (active, right) => {
+    setTimeout(bindCatalogTabClicks, 0);
+    return renderCatalogTabs(active, right);
+  });
+
+  async function switchCatalogTab(tab, { forceReload = false } = {}) {
     state.catalogTab = tab;
-    app.closeDialog();
-    if (tab === 'tracks') await loadTracks({ resetPage: true });
-    else if (tab === 'artists') await entities.loadArtists({ resetPage: true });
-    else if (tab === 'albums') await entities.loadAlbums({ resetPage: true });
+    app.setHash(tab === 'tracks' ? 'catalog' : `catalog/${tab}`);
+    if (tab === 'tracks') await showTracks({ forceReload });
+    else if (tab === 'artists') await entities.showArtists({ forceReload });
+    else if (tab === 'albums') await entities.showAlbums({ forceReload });
+    else if (tab === 'lyrics') await lyricsView.showLyrics({ forceReload });
   }
 
-  async function loadTracks({ resetPage = false } = {}) {
+  async function loadTracks({ resetPage = false, keepSelection = false } = {}) {
     if (resetPage) {
       state.pageIndex = 0;
       state.cursorHistory = [''];
@@ -97,21 +132,75 @@ export function createCatalogController(app) {
     const cursor = state.cursorHistory[state.pageIndex] || '';
     const params = new URLSearchParams({ source: state.source, limit: String(state.pageSize) });
     if (state.q.trim()) params.set('q', state.q.trim());
+    if (state.language) params.set('language', state.language);
     if (state.missingLoudnessOnly) params.set('missingLoudness', '1');
     if (cursor) params.set('cursor', cursor);
     const data = await api(`/api/catalog/tracks?${params.toString()}`);
     state.tracks = data.tracks || [];
+    state.tracksLoaded = true;
     if (typeof data.total === 'number') {
       state.total = data.total;
-      if (state.source === 'all' && !state.q.trim() && !state.missingLoudnessOnly) {
+      if (state.source === 'all' && !state.q.trim() && !state.language && !state.missingLoudnessOnly) {
         state.allTotal = data.total;
       }
     }
     state.nextCursor = data.nextCursor || null;
     if (state.nextCursor) state.cursorHistory[state.pageIndex + 1] = state.nextCursor;
-    state.selectedIds.clear();
-    app.closeDialog();
-    renderTracksView();
+    if (!keepSelection) state.selectedIds.clear();
+
+    const allBtn = document.querySelector('[data-source="all"]');
+    if (allBtn && state.allTotal != null) allBtn.textContent = `全部 (${state.allTotal})`;
+
+    if (document.getElementById('cat-content')) renderTracksBody();
+    else renderTracksShell();
+  }
+
+  async function showTracks({ forceReload = false } = {}) {
+    renderTracksShell();
+    if (!state.tracksLoaded || forceReload) {
+      const box = document.getElementById('cat-content');
+      if (box) box.innerHTML = '<div class="empty-state">正在加载曲目列表…</div>';
+      await loadTracks({ keepSelection: !forceReload });
+    } else {
+      renderTracksBody();
+    }
+  }
+
+  function openLoudnessBackfillDialog() {
+    ensureFfmpeg().then((ff) => {
+      app.openDialog('批量响度补算（EBU R128）', `
+        <form id="loud-backfill-form" class="form-stack">
+          <div class="readonly-box">
+            本机 FFmpeg 状态：<strong>${ff.available ? `已就绪（${esc(ff.version || '可用')}）` : '未检测到，请先安装 FFmpeg 或设置 FLARETUNE_FFMPEG'}</strong>
+          </div>
+          <label class="field">
+            <span>本次补算数量上限（仅处理缺少响度的本地曲目）</span>
+            <select name="limit">
+              <option value="50">50 首</option>
+              <option value="100" selected>100 首</option>
+              <option value="300">300 首</option>
+              <option value="500">500 首</option>
+            </select>
+          </label>
+          <div class="track-sub">任务将在后台运行，进度显示在左下角任务队列，完成后当前列表会自动刷新。</div>
+          <div class="form-actions">
+            <button type="button" id="loud-dlg-cancel" class="btn">取消</button>
+            <button type="submit" class="btn btn-primary" ${ff.available ? '' : 'disabled'}>开始后台补算</button>
+          </div>
+        </form>
+      `);
+      document.getElementById('loud-dlg-cancel')?.addEventListener('click', app.closeDialog);
+      document.getElementById('loud-backfill-form')?.addEventListener('submit', async (e) => {
+        e.preventDefault();
+        const limit = Number(new FormData(e.currentTarget).get('limit') || 100);
+        try {
+          await api('/api/loudness/backfill', { method: 'POST', body: { limit } });
+          toast(`已启动响度补算任务（最多 ${limit} 首）。`);
+          app.closeDialog();
+          app.refreshTasks();
+        } catch (err) { toast(err.message, 'error'); }
+      });
+    });
   }
 
   function openBatchEditDialog() {
@@ -130,7 +219,7 @@ export function createCatalogController(app) {
 
     app.openDialog(`批量编辑（已选 ${items.length} 首）`, `
       <form id="batch-edit-form" class="form-stack">
-        <div class="track-sub">已选包含：本地源 ${localCount} 首${extCount ? `，三方源 ${extCount} 首（三方源仅支持修改语种，歌手与专辑将自动跳过）` : ''}</div>
+        <div class="readonly-box">已选：本地源 ${localCount} 首${extCount ? `，三方源 ${extCount} 首（三方源仅修改语种，歌手与专辑自动跳过）` : ''}</div>
         <label class="field"><span>统一语种</span>${langSelectHtml('language', '__keep__', true)}</label>
         ${localCount ? `
           <div class="modal-section">
@@ -141,7 +230,7 @@ export function createCatalogController(app) {
         ` : ''}
         <div class="form-actions" style="justify-content:space-between">
           <button type="button" id="batch-delete-btn" class="btn btn-danger">批量删除 / 移出</button>
-          <div style="display:flex;gap:8px">
+          <div class="row-actions">
             <button type="button" id="batch-cancel-btn" class="btn">取消</button>
             <button type="submit" class="btn btn-primary">应用修改</button>
           </div>
@@ -186,13 +275,22 @@ export function createCatalogController(app) {
     });
   }
 
-  async function openSingleTrackDialog(summaryTrack) {
+  async function openSingleTrackDialog(summaryOrId, onSaved) {
+    const summaryTrack = typeof summaryOrId === 'string'
+      ? (state.tracks.find((t) => t.id === summaryOrId) || { id: summaryOrId, title: '曲目' })
+      : summaryOrId;
+
     app.openDialog('加载曲目详情…', '<div class="empty-state">正在读取最新曲目信息…</div>');
     let track = summaryTrack;
     try {
       const res = await api(`/api/catalog/tracks/${encodeURIComponent(summaryTrack.id)}`);
       if (res?.track) track = res.track;
-    } catch { /* fallback to list item */ }
+    } catch (err) {
+      if (typeof summaryOrId === 'string') {
+        app.closeDialog();
+        return toast(err.message, 'error');
+      }
+    }
 
     const isExternal = Boolean(track.source && track.source !== 'local');
     let coverPatch = { mode: 'keep', coverRef: null };
@@ -201,26 +299,25 @@ export function createCatalogController(app) {
     const gain = track.trackGainDb ?? track.loudness?.trackGainDb;
 
     app.openDialog(isExternal ? '编辑三方已入库曲目' : '编辑本地曲目', `
-      <div class="track-cell" style="margin-bottom:4px">
-        ${coverThumbHtml({ src: coverSrc(track.coverUrl), id: track.id, attr: 'data-dlg-play', title: '双击封面试听' })}
+      <div class="dialog-entity-head">
+        ${coverThumbHtml({ src: coverSrc(track.coverUrl), id: track.id, attr: 'data-dlg-play', title: '点击试听' })}
         <div style="min-width:0;flex:1">
-          <div class="track-title">${esc(track.title)}</div>
-          <div class="track-sub">${esc(sourceLabel(track.source))} · <code>${esc(track.id)}</code></div>
+          <div class="track-title">${esc(track.title)} ${sourceBadgeHtml(track.source)}</div>
+          <div class="track-sub">${esc(track.artist || '未知歌手')} · <code>${esc(track.id)}</code></div>
         </div>
       </div>
       <form id="single-edit-form" class="form-stack">
         <div class="field"><span>封面</span><div id="track-cover-field"></div></div>
         <label class="field"><span>歌名</span><input name="title" value="${esc(track.title)}" required /></label>
         ${isExternal ? `
-          <div class="field">
-            <span>歌手（三方来源只读）</span>
-            <div class="readonly-box">${esc(track.artist || '未知歌手')}</div>
+          <div class="form-row-2">
+            <div class="field"><span>歌手（三方只读）</span><div class="readonly-box">${esc(track.artist || '未知歌手')}</div></div>
+            <div class="field"><span>专辑（三方只读）</span><div class="readonly-box">${esc(track.album || '—')}</div></div>
           </div>
-          <div class="field">
-            <span>专辑（三方来源只读）</span>
-            <div class="readonly-box">${esc(track.album || '—')}</div>
+          <div class="readonly-box" style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap">
+            <span>三方曲目仅支持修改歌名、语种与封面；同名歌手可在「歌手」页归并。</span>
+            <button type="button" id="dlg-go-artists" class="btn btn-sm">前往歌手页 →</button>
           </div>
-          <div class="track-sub">三方来源歌曲仅支持修改歌名、语种与封面；如需归并同名歌手，请前往「歌手」页合并。</div>
           <label class="field"><span>语种</span>${langSelectHtml('language', track.language || '')}</label>
         ` : `
           <div class="field"><span>关联歌手（支持多歌手与排序）</span><div id="track-artist-picker"></div></div>
@@ -234,7 +331,7 @@ export function createCatalogController(app) {
             <label class="field"><span>碟号（Disc）</span><input name="discNumber" type="number" min="1" value="${esc(track.discNumber ?? '')}" placeholder="可选" /></label>
           </div>
           <div class="modal-section">
-            <div class="modal-section-title">本地音频维护（响度：${gain != null ? `${Number(gain).toFixed(1)} dB` : '未测算'}）</div>
+            <div class="modal-section-title">本地音频维护（当前响度：<strong id="dlg-loudness-val">${gain != null ? `${Number(gain).toFixed(1)} dB` : '未测算'}</strong>）</div>
             <div class="row-actions">
               <label class="btn btn-sm cover-upload-label">
                 替换音频文件
@@ -246,19 +343,24 @@ export function createCatalogController(app) {
         `}
         <div class="form-actions" style="justify-content:space-between;margin-top:8px">
           <button type="button" id="single-delete-btn" class="btn btn-danger">${isExternal ? '移出曲库' : '删除曲目'}</button>
-          <div style="display:flex;gap:8px">
+          <div class="row-actions">
             <button type="button" id="single-cancel-btn" class="btn">取消</button>
             <button type="submit" class="btn btn-primary">保存修改</button>
           </div>
         </div>
       </form>
-    `);
+    `, { size: 'lg' });
 
     mountCoverField(document.getElementById('track-cover-field'), {
       coverUrl: track.coverUrl || '',
       isLocal: !isExternal,
       customCover: Boolean(track.customCover),
       onChange: (p) => { coverPatch = p; },
+    });
+
+    document.getElementById('dlg-go-artists')?.addEventListener('click', () => {
+      app.closeDialog();
+      app.navigate('catalog', 'artists');
     });
 
     if (!isExternal) {
@@ -283,9 +385,16 @@ export function createCatalogController(app) {
             'X-File-Name': encodeURIComponent(file.name),
             'X-Expected-Updated-At': track.updatedAt || '',
           });
-          if (res.track) track = res.track;
+          if (res.track) {
+            track = res.track;
+            const idx = state.tracks.findIndex((t) => t.id === track.id);
+            if (idx >= 0) state.tracks[idx] = track;
+            if (document.getElementById('cat-content')) renderTracksBody();
+          }
+          const lv = document.getElementById('dlg-loudness-val');
+          if (lv) lv.textContent = '未测算（已替换音频）';
           toast('音频替换成功，旧响度已重置。');
-          await loadTracks();
+          if (onSaved) onSaved();
         } catch (err) { toast(err.message, 'error'); }
       });
       document.getElementById('single-loudness-btn')?.addEventListener('click', async (e) => {
@@ -294,10 +403,18 @@ export function createCatalogController(app) {
         btn.textContent = '测算中…';
         try {
           const res = await api(`/api/loudness/track/${encodeURIComponent(track.id)}`, { method: 'POST', body: {} });
-          toast(`响度已更新：${Number(res.trackGainDb).toFixed(1)} dB`);
-          await loadTracks();
+          const valText = `${Number(res.trackGainDb).toFixed(1)} dB`;
+          const lv = document.getElementById('dlg-loudness-val');
+          if (lv) lv.textContent = valText;
+          const idx = state.tracks.findIndex((t) => t.id === track.id);
+          if (idx >= 0) {
+            state.tracks[idx] = { ...state.tracks[idx], trackGainDb: res.trackGainDb };
+            if (document.getElementById('cat-content')) renderTracksBody();
+          }
+          toast(`响度已更新：${valText}`);
         } catch (err) {
           toast(err.message, 'error');
+        } finally {
           btn.disabled = false;
           btn.textContent = '立即测算响度';
         }
@@ -305,7 +422,7 @@ export function createCatalogController(app) {
     }
 
     document.getElementById('single-cancel-btn')?.addEventListener('click', app.closeDialog);
-    document.querySelector('[data-dlg-play]')?.addEventListener('dblclick', () => app.playRemoteTrack(track));
+    document.querySelector('[data-dlg-play]')?.addEventListener('click', () => app.playRemoteTrack(track));
     document.getElementById('single-edit-form')?.addEventListener('submit', async (e) => {
       e.preventDefault();
       const fd = new FormData(e.currentTarget);
@@ -333,7 +450,8 @@ export function createCatalogController(app) {
         if (idx >= 0 && res.track) state.tracks[idx] = res.track;
         toast('已保存曲目信息。');
         app.closeDialog();
-        renderTracksView();
+        if (document.getElementById('cat-content')) renderTracksBody();
+        if (onSaved) onSaved();
       } catch (err) { toast(err.message, 'error'); }
     });
     document.getElementById('single-delete-btn')?.addEventListener('click', async () => {
@@ -348,22 +466,20 @@ export function createCatalogController(app) {
         });
         toast(isExternal ? '已移出曲库。' : '已删除曲目。');
         app.closeDialog();
-        await loadTracks();
+        if (state.tracksLoaded) await loadTracks();
+        if (onSaved) onSaved();
       } catch (err) { toast(err.message, 'error'); }
     });
   }
 
-  function renderTracksView() {
+  function renderTracksShell() {
     const main = document.getElementById('main-content');
-    const rows = state.tracks;
-    const selectedCount = state.selectedIds.size;
-    const totalPages = state.total > 0 ? Math.max(1, Math.ceil(state.total / state.pageSize)) : null;
-
     main.innerHTML = `
       ${renderCatalogTabs('tracks', `
-        <button type="button" id="cat-reconcile-btn" class="btn btn-sm">全量核验/补全元数据</button>
-        <a class="btn btn-sm" href="/api/catalog/export?source=${encodeURIComponent(state.source)}&q=${encodeURIComponent(state.q)}&format=csv">导出 CSV</a>
-        <a class="btn btn-sm" href="/api/catalog/export?source=${encodeURIComponent(state.source)}&q=${encodeURIComponent(state.q)}&format=json">导出 JSON</a>
+        <button type="button" id="cat-refresh-btn" class="btn btn-sm">刷新</button>
+        <button type="button" id="cat-loudness-btn" class="btn btn-sm">批量补算响度</button>
+        <button type="button" id="cat-reconcile-btn" class="btn btn-sm">元数据核验</button>
+        <a id="cat-export-csv" class="btn btn-sm" href="${esc(buildExportHref())}">导出 CSV</a>
       `)}
       <div class="toolbar-stack">
         <div class="toolbar-row">
@@ -372,34 +488,98 @@ export function createCatalogController(app) {
         <div class="toolbar-row">
           <div class="segmented" role="tablist" aria-label="来源筛选">
             <button type="button" class="seg-btn ${state.source === 'all' && !state.missingLoudnessOnly ? 'active' : ''}" data-source="all">全部${state.allTotal != null ? ` (${state.allTotal})` : ''}</button>
-            <button type="button" class="seg-btn ${state.source === 'local' && !state.missingLoudnessOnly ? 'active' : ''}" data-source="local">本地源</button>
-            <button type="button" class="seg-btn ${state.source === 'youtube' && !state.missingLoudnessOnly ? 'active' : ''}" data-source="youtube">YouTube Music</button>
+            ${getSources().map((s) => `<button type="button" class="seg-btn ${state.source === s.id && !state.missingLoudnessOnly ? 'active' : ''}" data-source="${esc(s.id)}">${esc(s.label)}${s.enabled === false ? '（已停用）' : ''}</button>`).join('')}
           </div>
+          <select id="cat-lang-filter" class="btn btn-sm" aria-label="语种筛选">
+            <option value="" ${state.language === '' ? 'selected' : ''}>全部语种</option>
+            <option value="__unset__" ${state.language === '__unset__' ? 'selected' : ''}>未标记语种</option>
+            ${LANG_OPTIONS.filter(([v]) => v).map(([v, l]) => `<option value="${esc(v)}" ${state.language === v ? 'selected' : ''}>${esc(l)}</option>`).join('')}
+          </select>
           <label class="check-row" style="margin-left:4px">
             <input type="checkbox" id="cat-missing-loudness" ${state.missingLoudnessOnly ? 'checked' : ''} />
             <span>仅看缺响度（本地）</span>
           </label>
         </div>
       </div>
+      <div id="cat-content"></div>
+    `;
 
+    bindCatalogTabClicks();
+    const syncExportHref = () => {
+      const a = document.getElementById('cat-export-csv');
+      if (a) a.href = buildExportHref();
+    };
+    const syncSegActive = () => {
+      main.querySelectorAll('[data-source]').forEach((b) => {
+        b.classList.toggle('active', !state.missingLoudnessOnly && b.dataset.source === state.source);
+      });
+    };
+
+    let searchTimer;
+    document.getElementById('cat-search')?.addEventListener('input', (e) => {
+      state.q = e.target.value;
+      syncExportHref();
+      clearTimeout(searchTimer);
+      searchTimer = setTimeout(() => loadTracks({ resetPage: true }).catch((err) => toast(err.message, 'error')), 280);
+    });
+    main.querySelectorAll('[data-source]').forEach((btn) => btn.addEventListener('click', () => {
+      state.source = btn.dataset.source;
+      state.missingLoudnessOnly = false;
+      const cb = document.getElementById('cat-missing-loudness');
+      if (cb) cb.checked = false;
+      syncSegActive();
+      syncExportHref();
+      loadTracks({ resetPage: true }).catch((err) => toast(err.message, 'error'));
+    }));
+    document.getElementById('cat-lang-filter')?.addEventListener('change', (e) => {
+      state.language = e.target.value;
+      syncExportHref();
+      loadTracks({ resetPage: true }).catch((err) => toast(err.message, 'error'));
+    });
+    document.getElementById('cat-missing-loudness')?.addEventListener('change', (e) => {
+      state.missingLoudnessOnly = e.target.checked;
+      syncSegActive();
+      syncExportHref();
+      loadTracks({ resetPage: true }).catch((err) => toast(err.message, 'error'));
+    });
+    document.getElementById('cat-refresh-btn')?.addEventListener('click', () => {
+      loadTracks({ keepSelection: true }).catch((err) => toast(err.message, 'error'));
+    });
+    document.getElementById('cat-loudness-btn')?.addEventListener('click', openLoudnessBackfillDialog);
+    document.getElementById('cat-reconcile-btn')?.addEventListener('click', async () => {
+      try {
+        await api('/api/catalog/reconcile', { method: 'POST', body: { full: true, recoverSource: true } });
+        toast('已启动全量元数据核验与补全任务，可在左下角任务队列查看进度。');
+        app.refreshTasks();
+      } catch (err) { toast(err.message, 'error'); }
+    });
+  }
+
+  function renderTracksBody() {
+    const box = document.getElementById('cat-content');
+    if (!box) return;
+    const rows = state.tracks;
+    const selectedCount = state.selectedIds.size;
+    const totalPages = state.total > 0 ? Math.max(1, Math.ceil(state.total / state.pageSize)) : null;
+
+    box.innerHTML = `
       <div class="table-wrap">
         <table class="data-table">
           <thead>
             <tr>
-              <th style="width:32px"><input type="checkbox" id="cat-check-all" ${rows.length && selectedCount === rows.length ? 'checked' : ''} /></th>
-              <th>曲目（双击封面试听）</th>
+              <th style="width:34px"><input type="checkbox" id="cat-check-all" ${rows.length && selectedCount === rows.length ? 'checked' : ''} /></th>
+              <th>曲目（点击封面试听）</th>
               <th>来源</th>
               <th>专辑</th>
               <th>语种</th>
-              <th>时长</th>
-              <th>响度</th>
-              <th style="width:68px"></th>
+              <th class="num-cell">时长</th>
+              <th class="num-cell">响度</th>
+              <th style="width:72px"></th>
             </tr>
           </thead>
           <tbody>
             ${rows.length ? rows.map((t) => {
               const checked = state.selectedIds.has(t.id);
-              const isYt = t.source === 'youtube';
               const gain = t.trackGainDb ?? t.loudness?.trackGainDb;
               const avail = typeof t.availability === 'object' ? t.availability?.status : t.availability;
               return `
@@ -408,17 +588,17 @@ export function createCatalogController(app) {
                   <td>
                     <div class="track-cell">
                       ${coverThumbHtml({ src: coverSrc(t.coverUrl), id: t.id, attr: 'data-dbl-play' })}
-                      <div>
+                      <div style="min-width:0">
                         <div class="track-title">${esc(t.title)}</div>
-                        <div class="track-sub">${esc(t.artist || '未知歌手')}${avail && avail !== 'available' ? ` · ${esc(avail)}` : ''}</div>
+                        <div class="track-sub">${esc(t.artist || '未知歌手')}${avail && avail !== 'available' ? ` <span class="source-pill warn" title="该音源当前不可用，曲库数据仍保留">${esc(availabilityLabel(avail))}</span>` : ''}</div>
                       </div>
                     </div>
                   </td>
-                  <td><span class="source-pill ${isYt ? 'youtube' : ''}">${isYt ? 'YT' : '本地'}</span></td>
+                  <td>${sourceBadgeHtml(t.source)}</td>
                   <td>${esc(t.album || '—')}</td>
-                  <td>${esc(t.language || '—')}</td>
-                  <td>${formatDuration(t.duration)}</td>
-                  <td>${gain != null ? `${Number(gain).toFixed(1)} dB` : '—'}</td>
+                  <td>${esc(langLabel(t.language))}</td>
+                  <td class="num-cell">${formatDuration(t.duration)}</td>
+                  <td class="num-cell">${gain != null ? `${Number(gain).toFixed(1)} dB` : '—'}</td>
                   <td><button type="button" class="btn btn-sm edit-track-btn" data-id="${esc(t.id)}">编辑</button></td>
                 </tr>`;
             }).join('') : '<tr><td colspan="8" class="empty-state">暂无匹配曲目</td></tr>'}
@@ -441,29 +621,14 @@ export function createCatalogController(app) {
       ${selectedCount ? `
         <div class="batch-bar">
           <span>已选择 <strong>${selectedCount}</strong> 首曲目</span>
-          <div style="display:flex;gap:8px">
+          <div class="row-actions">
             <button type="button" id="cat-clear-sel" class="btn btn-sm">取消选择</button>
+            <button type="button" id="cat-ai-lang-btn" class="btn btn-sm">AI 判语种</button>
             <button type="button" id="cat-open-batch" class="btn btn-primary btn-sm">批量编辑 / 删除</button>
           </div>
         </div>` : ''}
     `;
 
-    bindCatalogTabClicks();
-    let searchTimer;
-    document.getElementById('cat-search')?.addEventListener('input', (e) => {
-      state.q = e.target.value;
-      clearTimeout(searchTimer);
-      searchTimer = setTimeout(() => loadTracks({ resetPage: true }).catch((err) => toast(err.message, 'error')), 280);
-    });
-    main.querySelectorAll('[data-source]').forEach((btn) => btn.addEventListener('click', () => {
-      state.source = btn.dataset.source;
-      state.missingLoudnessOnly = false;
-      loadTracks({ resetPage: true }).catch((err) => toast(err.message, 'error'));
-    }));
-    document.getElementById('cat-missing-loudness')?.addEventListener('change', (e) => {
-      state.missingLoudnessOnly = e.target.checked;
-      loadTracks({ resetPage: true }).catch((err) => toast(err.message, 'error'));
-    });
     document.getElementById('cat-page-size')?.addEventListener('change', (e) => {
       state.pageSize = Number(e.target.value);
       loadTracks({ resetPage: true }).catch((err) => toast(err.message, 'error'));
@@ -480,334 +645,108 @@ export function createCatalogController(app) {
         loadTracks().catch((err) => toast(err.message, 'error'));
       }
     });
-    document.getElementById('cat-reconcile-btn')?.addEventListener('click', async () => {
-      try {
-        await api('/api/catalog/reconcile', { method: 'POST', body: { full: true, recoverSource: true } });
-        toast('已启动全量元数据核验与补全任务，可在「任务队列」查看进度。');
-        app.refreshTasks();
-      } catch (err) { toast(err.message, 'error'); }
-    });
     document.getElementById('cat-check-all')?.addEventListener('change', (e) => {
       if (e.target.checked) rows.forEach((r) => state.selectedIds.add(r.id));
       else state.selectedIds.clear();
-      renderTracksView();
+      renderTracksBody();
     });
     document.getElementById('cat-clear-sel')?.addEventListener('click', () => {
       state.selectedIds.clear();
-      renderTracksView();
+      renderTracksBody();
     });
     document.getElementById('cat-open-batch')?.addEventListener('click', openBatchEditDialog);
-    main.querySelectorAll('.row-check').forEach((cb) => cb.addEventListener('click', (e) => {
+    document.getElementById('cat-ai-lang-btn')?.addEventListener('click', () => {
+      const items = [...state.selectedIds].map((id) => state.tracks.find((t) => t.id === id)).filter(Boolean);
+      openAiLanguageTaggerDialog(app, {
+        items,
+        onApply: async (chosen) => {
+          const byLang = new Map();
+          for (const { id, language } of chosen) {
+            const track = items.find((t) => t.id === id);
+            if (!track) continue;
+            if (!byLang.has(language)) byLang.set(language, []);
+            byLang.get(language).push(track);
+          }
+          let ok = 0;
+          let fail = 0;
+          for (const [language, group] of byLang.entries()) {
+            const res = await api('/api/catalog/tracks/batch-update', {
+              method: 'POST',
+              body: { items: group, patch: { language } },
+            });
+            ok += Number(res.succeeded || 0);
+            fail += Number(res.failed || 0);
+          }
+          toast(`AI 语种写入完成：成功 ${ok} 首${fail ? `，失败 ${fail} 首` : ''}。`);
+          await loadTracks();
+        },
+      });
+    });
+    box.querySelectorAll('.row-check').forEach((cb) => cb.addEventListener('click', (e) => {
       e.stopPropagation();
       if (cb.checked) state.selectedIds.add(cb.dataset.id);
       else state.selectedIds.delete(cb.dataset.id);
-      renderTracksView();
+      renderTracksBody();
     }));
-    main.querySelectorAll('[data-dbl-play]').forEach((el) => {
-      el.addEventListener('click', (e) => e.stopPropagation());
-      el.addEventListener('dblclick', (e) => {
+    box.querySelectorAll('[data-dbl-play]').forEach((el) => {
+      el.addEventListener('click', (e) => {
         e.stopPropagation();
         const track = state.tracks.find((t) => t.id === el.dataset.dblPlay);
         if (track) app.playRemoteTrack(track);
       });
     });
-    main.querySelectorAll('.edit-track-btn').forEach((btn) => btn.addEventListener('click', (e) => {
+    box.querySelectorAll('.edit-track-btn').forEach((btn) => btn.addEventListener('click', (e) => {
       e.stopPropagation();
       const track = state.tracks.find((t) => t.id === btn.dataset.id);
       if (track) openSingleTrackDialog(track);
     }));
-    main.querySelectorAll('tbody tr[data-track-id]').forEach((tr) => tr.addEventListener('click', () => {
+    box.querySelectorAll('tbody tr[data-track-id]').forEach((tr) => tr.addEventListener('click', () => {
       const id = tr.dataset.trackId;
       if (state.selectedIds.has(id)) state.selectedIds.delete(id);
       else state.selectedIds.add(id);
-      renderTracksView();
+      renderTracksBody();
     }));
   }
 
-  function openIngestEditDialog(file) {
-    app.openDialog('入库前编辑元数据', `
-      <form id="ingest-edit-form" class="form-stack">
-        <div class="track-sub">文件：<code>${esc(file.path)}</code></div>
-        <label class="field"><span>歌名</span><input name="title" value="${esc(file.title || '')}" required /></label>
-        <div class="form-row-2">
-          <label class="field"><span>歌手</span><input name="artist" value="${esc(file.artist || '')}" /></label>
-          <label class="field"><span>专辑</span><input name="album" value="${esc(file.album || '')}" /></label>
-        </div>
-        <div class="form-row-2">
-          <label class="field"><span>语种</span>${langSelectHtml('language', file.language || '')}</label>
-          <label class="field"><span>年份</span><input name="year" type="number" value="${esc(file.year ?? '')}" /></label>
-        </div>
-        <div class="form-row-2">
-          <label class="field"><span>轨号</span><input name="trackNumber" type="number" min="1" value="${esc(file.trackNumber ?? '')}" /></label>
-          <label class="field"><span>碟号</span><input name="discNumber" type="number" min="1" value="${esc(file.discNumber ?? '')}" /></label>
-        </div>
-        ${file.hasCover ? `
-          <label class="check-row">
-            <input type="checkbox" name="includeCover" ${file.includeCover !== false ? 'checked' : ''} />
-            <span>同时上传内嵌封面</span>
-          </label>` : ''}
-        <div class="form-actions">
-          <button type="button" id="ing-edit-cancel" class="btn">取消</button>
-          <button type="submit" class="btn btn-primary">确定</button>
-        </div>
-      </form>
-    `);
-    document.getElementById('ing-edit-cancel')?.addEventListener('click', app.closeDialog);
-    document.getElementById('ingest-edit-form')?.addEventListener('submit', (e) => {
-      e.preventDefault();
-      const fd = new FormData(e.currentTarget);
-      file.title = String(fd.get('title') || '').trim() || file.title;
-      file.artist = String(fd.get('artist') || '').trim();
-      file.album = String(fd.get('album') || '').trim();
-      file.language = String(fd.get('language') || '');
-      file.year = String(fd.get('year') || '').trim() ? Number(fd.get('year')) : null;
-      file.trackNumber = String(fd.get('trackNumber') || '').trim() ? Number(fd.get('trackNumber')) : null;
-      file.discNumber = String(fd.get('discNumber') || '').trim() ? Number(fd.get('discNumber')) : null;
-      if (file.hasCover) file.includeCover = fd.get('includeCover') === 'on';
-      app.closeDialog();
-      renderIngestView();
-    });
-  }
-
-  function renderIngestView() {
-    const main = document.getElementById('main-content');
-    const needle = state.ingestQ.trim().toLowerCase();
-    const files = state.scannedFiles.filter((f) => {
-      if (state.ingestFilter === 'dup' && !f.duplicates?.length) return false;
-      if (state.ingestFilter === 'clean' && f.duplicates?.length) return false;
-      if (!needle) return true;
-      return [f.title, f.artist, f.album, f.path].filter(Boolean).join(' ').toLowerCase().includes(needle);
-    });
-    const totalPages = Math.max(1, Math.ceil(files.length / state.ingestPageSize));
-    if (state.ingestPage >= totalPages) state.ingestPage = 0;
-    const start = state.ingestPage * state.ingestPageSize;
-    const pageFiles = files.slice(start, start + state.ingestPageSize);
-
-    main.innerHTML = `
-      <div class="page-header">
-        <h1>本地目录批量入库</h1>
-        <span class="track-sub">FFmpeg：${state.ffmpeg.available ? '可用' : '未检测到'}</span>
-      </div>
-      <div class="section-card">
-        <div class="toolbar-stack" style="margin-bottom:0">
-          <div class="toolbar-row">
-            <input id="ingest-path" class="search-input search-input-full" placeholder="输入本机音乐目录绝对路径，例如 D:\\Music\\Albums" value="${esc(state.scannedPath)}" />
-            <button type="button" id="ingest-scan-btn" class="btn btn-primary">扫描目录</button>
-          </div>
-          ${state.scannedFiles.length ? `
-            <div class="toolbar-row">
-              <label class="check-row"><input type="checkbox" id="ingest-loudness" ${state.ffmpeg.available ? 'checked' : 'disabled'} /><span>入库前 FFmpeg 测响度</span></label>
-              <select id="ingest-mode" class="btn btn-sm">
-                <option value="auto">上传通道：自动（>100MB 走 R2 直传）</option>
-                <option value="worker">强制经 Worker（≤100MB）</option>
-                <option value="direct">强制 R2 S3 直传</option>
-              </select>
-              <button type="button" id="ingest-start-btn" class="btn btn-primary" style="margin-left:auto">开始入库（已选 ${state.selectedLocalIds.size} 首）</button>
-            </div>` : ''}
-        </div>
-      </div>
-      ${state.scannedFiles.length ? `
-        <div class="toolbar-stack">
-          <div class="toolbar-row">
-            <input id="ingest-search" class="search-input search-input-full" type="search" placeholder="筛选已扫描曲目（歌名、歌手、专辑、路径）…" value="${esc(state.ingestQ)}" />
-          </div>
-          <div class="toolbar-row">
-            <div class="segmented" role="tablist">
-              <button type="button" class="seg-btn ${state.ingestFilter === 'all' ? 'active' : ''}" data-iflt="all">全部 (${state.scannedFiles.length})</button>
-              <button type="button" class="seg-btn ${state.ingestFilter === 'clean' ? 'active' : ''}" data-iflt="clean">无重复</button>
-              <button type="button" class="seg-btn ${state.ingestFilter === 'dup' ? 'active' : ''}" data-iflt="dup">疑似重复</button>
-            </div>
-          </div>
-        </div>
-        <div class="table-wrap">
-          <table class="data-table">
-            <thead>
-              <tr>
-                <th style="width:32px"><input type="checkbox" id="ingest-check-all" ${files.length && files.every((f) => state.selectedLocalIds.has(f.id)) ? 'checked' : ''} /></th>
-                <th>文件 / 歌名（双击封面试听）</th>
-                <th>歌手</th>
-                <th>专辑</th>
-                <th>语种</th>
-                <th>大小</th>
-                <th>查重</th>
-                <th style="width:68px"></th>
-              </tr>
-            </thead>
-            <tbody>
-              ${pageFiles.map((f) => `
-                <tr>
-                  <td><input type="checkbox" class="local-check" data-id="${esc(f.id)}" ${state.selectedLocalIds.has(f.id) ? 'checked' : ''} /></td>
-                  <td>
-                    <div class="track-cell">
-                      ${coverThumbHtml({
-                        src: f.hasCover ? `/api/local/file/${encodeURIComponent(f.id)}/cover` : '',
-                        id: f.id,
-                        attr: 'data-local-dbl',
-                      })}
-                      <div>
-                        <div class="track-title">${esc(f.title)}</div>
-                        <div class="track-sub">${esc(f.path)}</div>
-                      </div>
-                    </div>
-                  </td>
-                  <td>${esc(f.artist || '—')}</td>
-                  <td>${esc(f.album || '—')}</td>
-                  <td>${esc(f.language || '—')}</td>
-                  <td>${formatBytes(f.size)}</td>
-                  <td>${f.duplicates?.length ? `<span class="source-pill warn" title="${esc(f.duplicates.map((d) => `${d.title} - ${d.artist}`).join('\n'))}">疑似重复 (${f.duplicates.length})</span>` : '<span class="track-sub">无</span>'}</td>
-                  <td><button type="button" class="btn btn-sm edit-ingest-btn" data-id="${esc(f.id)}">编辑</button></td>
-                </tr>`).join('')}
-            </tbody>
-          </table>
-        </div>
-        <div class="pagination-bar">
-          <span class="track-sub">筛选匹配 ${files.length} 首 · 已选 ${state.selectedLocalIds.size} 首</span>
-          <div class="pagination-controls">
-            <button type="button" id="ing-prev" class="btn btn-sm" ${state.ingestPage === 0 ? 'disabled' : ''}>上一页</button>
-            <span class="page-indicator">第 ${state.ingestPage + 1} / ${totalPages} 页</span>
-            <button type="button" id="ing-next" class="btn btn-sm" ${state.ingestPage + 1 < totalPages ? '' : 'disabled'}>下一页</button>
-          </div>
-        </div>` : '<div class="empty-state">输入本地目录路径后点击扫描，即可双击封面试听、编辑标签、查重再批量入库。</div>'}
-    `;
-
-    document.getElementById('ingest-scan-btn')?.addEventListener('click', async () => {
-      const path = document.getElementById('ingest-path')?.value?.trim();
-      if (!path) return toast('请输入目录路径。', 'error');
-      try {
-        const res = await api('/api/local/scan', { method: 'POST', body: { path, checkDuplicates: true } });
-        state.scannedPath = res.path;
-        state.scannedFiles = res.files || [];
-        state.ingestPage = 0;
-        state.ingestQ = '';
-        state.ingestFilter = 'all';
-        state.ffmpeg = res.ffmpeg || { available: false };
-        state.selectedLocalIds = new Set(state.scannedFiles.filter((f) => !f.duplicates?.length).map((f) => f.id));
-        toast(`扫描完成：发现 ${state.scannedFiles.length} 首音频。`);
-        renderIngestView();
-      } catch (err) { toast(err.message, 'error'); }
-    });
-    document.getElementById('ingest-search')?.addEventListener('input', (e) => {
-      state.ingestQ = e.target.value;
-      state.ingestPage = 0;
-      renderIngestView();
-    });
-    main.querySelectorAll('[data-iflt]').forEach((btn) => btn.addEventListener('click', () => {
-      state.ingestFilter = btn.dataset.iflt;
-      state.ingestPage = 0;
-      renderIngestView();
-    }));
-    document.getElementById('ingest-check-all')?.addEventListener('change', (e) => {
-      if (e.target.checked) files.forEach((f) => state.selectedLocalIds.add(f.id));
-      else files.forEach((f) => state.selectedLocalIds.delete(f.id));
-      renderIngestView();
-    });
-    main.querySelectorAll('.local-check').forEach((cb) => cb.addEventListener('change', () => {
-      if (cb.checked) state.selectedLocalIds.add(cb.dataset.id);
-      else state.selectedLocalIds.delete(cb.dataset.id);
-      renderIngestView();
-    }));
-    main.querySelectorAll('[data-local-dbl]').forEach((el) => el.addEventListener('dblclick', () => {
-      const file = state.scannedFiles.find((f) => f.id === el.dataset.localDbl);
-      if (file) app.playLocalFile(file);
-    }));
-    main.querySelectorAll('.edit-ingest-btn').forEach((btn) => btn.addEventListener('click', () => {
-      const file = state.scannedFiles.find((f) => f.id === btn.dataset.id);
-      if (file) openIngestEditDialog(file);
-    }));
-    document.getElementById('ing-prev')?.addEventListener('click', () => { state.ingestPage = Math.max(0, state.ingestPage - 1); renderIngestView(); });
-    document.getElementById('ing-next')?.addEventListener('click', () => { state.ingestPage = Math.min(totalPages - 1, state.ingestPage + 1); renderIngestView(); });
-    document.getElementById('ingest-start-btn')?.addEventListener('click', async () => {
-      const chosen = state.scannedFiles.filter((f) => state.selectedLocalIds.has(f.id));
-      if (!chosen.length) return toast('请至少选择一首本地音频。', 'error');
-      const measureLoudness = Boolean(document.getElementById('ingest-loudness')?.checked);
-      const uploadMode = document.getElementById('ingest-mode')?.value || 'auto';
-      try {
-        await api('/api/local/ingest', { method: 'POST', body: { items: chosen, measureLoudness, uploadMode } });
-        toast(`已启动批量入库任务（${chosen.length} 首），可在「任务队列」查看进度。`);
-        app.refreshTasks();
-      } catch (err) { toast(err.message, 'error'); }
-    });
-  }
-
-  async function renderLoudnessView() {
-    const main = document.getElementById('main-content');
-    main.innerHTML = '<div class="empty-state">正在检查 FFmpeg 与待补算曲目...</div>';
-    const [ffmpeg, pending] = await Promise.all([
-      api('/api/loudness/check'),
-      api('/api/catalog/tracks?missingLoudness=1&limit=50'),
-    ]);
-    state.ffmpeg = ffmpeg;
-    const tracks = pending.tracks || [];
-    main.innerHTML = `
-      <div class="page-header">
-        <h1>存量响度补算</h1>
-        <div class="row-actions">
-          <select id="loudness-limit" class="btn btn-sm" aria-label="每批数量">
-            <option value="50">每批 50 首</option>
-            <option value="100" selected>每批 100 首</option>
-            <option value="300">每批 300 首</option>
-            <option value="500">每批 500 首</option>
-          </select>
-          <button type="button" id="loudness-start-btn" class="btn btn-primary" ${ffmpeg.available && tracks.length ? '' : 'disabled'}>启动批量补算</button>
-        </div>
-      </div>
-      <div class="stat-grid">
-        <div class="stat-card"><div class="stat-label">本机 FFmpeg</div><div class="stat-value">${ffmpeg.available ? '已就绪' : '未安装'}</div></div>
-        <div class="stat-card"><div class="stat-label">待补算本地曲目</div><div class="stat-value">${pending.total ?? tracks.length}</div></div>
-      </div>
-      <div class="section-card">
-        <div class="section-card-head"><h3>待补算预览（双击封面试听）</h3></div>
-        ${tracks.length ? `<div class="table-wrap"><table class="data-table"><thead><tr><th>曲目</th><th>歌手</th><th>时长</th><th style="width:96px"></th></tr></thead><tbody>
-          ${tracks.map((t) => `
-            <tr>
-              <td><div class="track-cell">${coverThumbHtml({ src: coverSrc(t.coverUrl), id: t.id, attr: 'data-loud-dbl' })}<span>${esc(t.title)}</span></div></td>
-              <td>${esc(t.artist || '—')}</td>
-              <td>${formatDuration(t.duration)}</td>
-              <td><button type="button" class="btn btn-sm loud-one-btn" data-id="${esc(t.id)}" ${ffmpeg.available ? '' : 'disabled'}>单首补算</button></td>
-            </tr>`).join('')}
-        </tbody></table></div>` : '<div class="empty-state">所有本地曲目均已具备响度数据。</div>'}
-      </div>
-    `;
-    main.querySelectorAll('[data-loud-dbl]').forEach((el) => el.addEventListener('dblclick', () => {
-      const track = tracks.find((t) => t.id === el.dataset.loudDbl);
-      if (track) app.playRemoteTrack(track);
-    }));
-    main.querySelectorAll('.loud-one-btn').forEach((btn) => btn.addEventListener('click', async () => {
-      btn.disabled = true;
-      btn.textContent = '测算中…';
-      try {
-        const res = await api(`/api/loudness/track/${encodeURIComponent(btn.dataset.id)}`, { method: 'POST', body: {} });
-        toast(`响度已补算：${Number(res.trackGainDb).toFixed(1)} dB`);
-        await renderLoudnessView();
-      } catch (err) {
-        toast(err.message, 'error');
-        btn.disabled = false;
-        btn.textContent = '单首补算';
-      }
-    }));
-    document.getElementById('loudness-start-btn')?.addEventListener('click', async () => {
-      const limit = Number(document.getElementById('loudness-limit')?.value || 100);
-      try {
-        await api('/api/loudness/backfill', { method: 'POST', body: { limit } });
-        toast(`已启动响度补算任务（最多 ${limit} 首）。`);
-        app.refreshTasks();
-      } catch (err) { toast(err.message, 'error'); }
-    });
-  }
+  const ingestView = createIngestView(app, state, ensureFfmpeg);
 
   return {
     reset() {
       state.tracks = [];
+      state.tracksLoaded = false;
       state.allTotal = null;
+      state.source = 'all';
+      state.q = '';
+      state.language = '';
+      state.missingLoudnessOnly = false;
       state.pageIndex = 0;
       state.cursorHistory = [''];
       state.selectedIds.clear();
       state.scannedFiles = [];
       state.selectedLocalIds.clear();
       entities.reset();
+      lyricsView.reset();
     },
-    showCatalog: () => switchCatalogTab(state.catalogTab || 'tracks'),
-    showIngest: () => renderIngestView(),
-    showLoudness: () => renderLoudnessView(),
+    showCatalog: async (sub) => {
+      if (sub === 'loudness') {
+        state.catalogTab = 'tracks';
+        state.missingLoudnessOnly = true;
+        return showTracks({ forceReload: true });
+      }
+      const targetTab = (sub === 'artists' || sub === 'albums' || sub === 'tracks' || sub === 'lyrics')
+        ? sub
+        : (state.catalogTab || 'tracks');
+      return switchCatalogTab(targetTab);
+    },
+    showIngest: () => ingestView.showIngest(),
+    refreshActiveView: async () => {
+      if (state.catalogTab === 'tracks') return loadTracks({ keepSelection: true });
+      if (state.catalogTab === 'artists') return entities.loadArtists({ keepSelection: true });
+      if (state.catalogTab === 'albums') return entities.loadAlbums();
+      if (state.catalogTab === 'lyrics') return lyricsView.loadLyrics({ keepSelection: true });
+    },
+    openTrackEditor: openSingleTrackDialog,
+    openArtistEditor: entities.openArtistEditor,
+    openAlbumEditor: entities.openAlbumEditor,
   };
 }

@@ -3,7 +3,8 @@ import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { mkdir, readFile, rename, writeFile } from 'node:fs/promises';
 import { secrets } from 'just-secrets';
-import { targetUrl } from './core.mjs';
+import { DEFAULT_FOLDER_LANG_MAP, targetUrl } from './core.mjs';
+import { DEFAULT_AI_CONFIG } from './ai.mjs';
 
 const VAULT_SERVICE = 'FlareTune.manager';
 const STORE_VERSION = 1;
@@ -30,7 +31,14 @@ export function defaultBackupsDir() {
 const vaultKey = (scope, id, field) => `${scope}:${id}:${field}`;
 
 function emptyStore() {
-  return { version: STORE_VERSION, lastInstanceId: null, instances: [], cfProfiles: [] };
+  return {
+    version: STORE_VERSION,
+    lastInstanceId: null,
+    instances: [],
+    cfProfiles: [],
+    aiConfig: { ...DEFAULT_AI_CONFIG },
+    ingestPrefs: { folderLangEnabled: false, folderLangMap: { ...DEFAULT_FOLDER_LANG_MAP } },
+  };
 }
 
 function normalizeStore(raw) {
@@ -40,6 +48,17 @@ function normalizeStore(raw) {
     lastInstanceId: typeof raw.lastInstanceId === 'string' ? raw.lastInstanceId : null,
     instances: Array.isArray(raw.instances) ? raw.instances.filter((item) => item && typeof item.id === 'string') : [],
     cfProfiles: Array.isArray(raw.cfProfiles) ? raw.cfProfiles.filter((item) => item && typeof item.id === 'string') : [],
+    aiConfig: raw.aiConfig && typeof raw.aiConfig === 'object'
+      ? { ...DEFAULT_AI_CONFIG, ...raw.aiConfig }
+      : { ...DEFAULT_AI_CONFIG },
+    ingestPrefs: raw.ingestPrefs && typeof raw.ingestPrefs === 'object'
+      ? {
+        folderLangEnabled: Boolean(raw.ingestPrefs.folderLangEnabled),
+        folderLangMap: raw.ingestPrefs.folderLangMap && typeof raw.ingestPrefs.folderLangMap === 'object'
+          ? raw.ingestPrefs.folderLangMap
+          : { ...DEFAULT_FOLDER_LANG_MAP },
+      }
+      : { folderLangEnabled: false, folderLangMap: { ...DEFAULT_FOLDER_LANG_MAP } },
   };
 }
 
@@ -102,12 +121,12 @@ export class ManagerStore {
   }
 
   async getInstanceSecret(instanceId, field) {
-    if (!['password', 'setupSecret'].includes(field)) throw new Error(`不支持的实例密钥类型：${field}`);
+    if (field !== 'password') throw new Error(`不支持的实例密钥类型：${field}`);
     return this.vault.get({ service: VAULT_SERVICE, name: vaultKey('inst', instanceId, field) });
   }
 
   async setInstanceSecret(idOrName, field, value) {
-    if (!['password', 'setupSecret'].includes(field)) throw new Error(`不支持的实例密钥类型：${field}`);
+    if (field !== 'password') throw new Error(`不支持的实例密钥类型：${field}`);
     const secret = String(value || '');
     if (!secret) throw new Error('密钥内容不能为空。');
     const data = await this.load();
@@ -115,22 +134,20 @@ export class ManagerStore {
       || data.instances.find((item) => item.name.toLowerCase() === String(idOrName || '').trim().toLowerCase());
     if (!target) throw new Error(`未找到实例档案：${idOrName}`);
     await this.vault.set({ service: VAULT_SERVICE, name: vaultKey('inst', target.id, field), value: secret });
-    if (field === 'password') target.savedPassword = true;
-    if (field === 'setupSecret') target.savedSetupSecret = true;
+    target.savedPassword = true;
     target.updatedAt = new Date().toISOString();
     await this.persist(data);
     return target;
   }
 
   async clearInstanceSecret(idOrName, field) {
-    if (!['password', 'setupSecret'].includes(field)) throw new Error(`不支持的实例密钥类型：${field}`);
+    if (field !== 'password') throw new Error(`不支持的实例密钥类型：${field}`);
     const data = await this.load();
     const target = data.instances.find((item) => item.id === idOrName)
       || data.instances.find((item) => item.name.toLowerCase() === String(idOrName || '').trim().toLowerCase());
     if (!target) throw new Error(`未找到实例档案：${idOrName}`);
     await this.vault.delete({ service: VAULT_SERVICE, name: vaultKey('inst', target.id, field) }).catch(() => {});
-    if (field === 'password') target.savedPassword = false;
-    if (field === 'setupSecret') target.savedSetupSecret = false;
+    target.savedPassword = false;
     target.updatedAt = new Date().toISOString();
     await this.persist(data);
     return target;
@@ -159,7 +176,6 @@ export class ManagerStore {
       baseUrl,
       username,
       savedPassword: existing?.savedPassword || false,
-      savedSetupSecret: existing?.savedSetupSecret || false,
       cfProfileId,
       workerName: String(input.workerName ?? existing?.workerName ?? '').trim().slice(0, 120),
       d1DatabaseId: String(input.d1DatabaseId ?? existing?.d1DatabaseId ?? '').trim().slice(0, 80),
@@ -181,18 +197,6 @@ export class ManagerStore {
       profile.savedPassword = false;
     }
 
-    if (input.setupSecret) {
-      try {
-        await this.vault.set({ service: VAULT_SERVICE, name: vaultKey('inst', id, 'setupSecret'), value: input.setupSecret });
-        profile.savedSetupSecret = true;
-      } catch {
-        warnings.push('系统凭据库不可用，初始化 Key 未持久保存。');
-      }
-    } else if (input.clearSetupSecret && existing?.savedSetupSecret) {
-      await this.vault.delete({ service: VAULT_SERVICE, name: vaultKey('inst', id, 'setupSecret') }).catch(() => {});
-      profile.savedSetupSecret = false;
-    }
-
     data.instances = data.instances.filter((item) => item.id !== id);
     data.instances.push(profile);
     await this.persist(data);
@@ -204,7 +208,7 @@ export class ManagerStore {
     const target = data.instances.find((item) => item.id === id);
     if (!target) throw new Error('实例档案不存在。');
     if (target.savedPassword) await this.vault.delete({ service: VAULT_SERVICE, name: vaultKey('inst', id, 'password') }).catch(() => {});
-    if (target.savedSetupSecret) await this.vault.delete({ service: VAULT_SERVICE, name: vaultKey('inst', id, 'setupSecret') }).catch(() => {});
+    await this.vault.delete({ service: VAULT_SERVICE, name: vaultKey('inst', id, 'setupSecret') }).catch(() => {});
     data.instances = data.instances.filter((item) => item.id !== id);
     await this.persist(data);
     return target;
@@ -310,5 +314,71 @@ export class ManagerStore {
     }
     await this.persist(data);
     return target;
+  }
+
+  async getAiConfig() {
+    const data = await this.load();
+    return data.aiConfig || { ...DEFAULT_AI_CONFIG };
+  }
+
+  async getAiApiKey() {
+    return this.vault.get({ service: VAULT_SERVICE, name: vaultKey('ai', 'default', 'apiKey') });
+  }
+
+  async saveAiConfig(input = {}) {
+    const data = await this.load();
+    const existing = data.aiConfig || { ...DEFAULT_AI_CONFIG };
+    const provider = ['openai', 'gemini', 'ollama'].includes(input.provider) ? input.provider : existing.provider;
+    const baseUrl = String(input.baseUrl ?? existing.baseUrl ?? '').trim().slice(0, 300);
+    const model = String(input.model ?? existing.model ?? '').trim().slice(0, 120);
+    const next = {
+      provider,
+      baseUrl,
+      model,
+      savedApiKey: Boolean(existing.savedApiKey),
+      updatedAt: new Date().toISOString(),
+    };
+    const warnings = [];
+    if (input.clearApiKey) {
+      await this.vault.delete({ service: VAULT_SERVICE, name: vaultKey('ai', 'default', 'apiKey') }).catch(() => {});
+      next.savedApiKey = false;
+    } else if (input.apiKey) {
+      const secret = String(input.apiKey).trim();
+      try {
+        await this.vault.set({ service: VAULT_SERVICE, name: vaultKey('ai', 'default', 'apiKey'), value: secret });
+        next.savedApiKey = true;
+      } catch {
+        warnings.push('系统凭据库不可用，AI API Key 未持久保存。');
+      }
+    }
+    data.aiConfig = next;
+    await this.persist(data);
+    return { aiConfig: next, warning: warnings.join(' ') };
+  }
+
+  async getIngestPrefs() {
+    const data = await this.load();
+    return data.ingestPrefs || { folderLangEnabled: false, folderLangMap: { ...DEFAULT_FOLDER_LANG_MAP } };
+  }
+
+  async saveIngestPrefs(input = {}) {
+    const data = await this.load();
+    const existing = data.ingestPrefs || { folderLangEnabled: false, folderLangMap: { ...DEFAULT_FOLDER_LANG_MAP } };
+    const cleanMap = {};
+    if (input.folderLangMap && typeof input.folderLangMap === 'object') {
+      for (const [k, v] of Object.entries(input.folderLangMap)) {
+        const key = String(k || '').trim();
+        const val = String(v || '').trim();
+        if (key && ['zh', 'en', 'ja', 'ko', 'instrumental', 'other'].includes(val)) {
+          cleanMap[key] = val;
+        }
+      }
+    }
+    data.ingestPrefs = {
+      folderLangEnabled: input.folderLangEnabled !== undefined ? Boolean(input.folderLangEnabled) : existing.folderLangEnabled,
+      folderLangMap: input.folderLangMap ? cleanMap : existing.folderLangMap,
+    };
+    await this.persist(data);
+    return data.ingestPrefs;
   }
 }

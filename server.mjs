@@ -4,11 +4,13 @@ import { readFile } from 'node:fs/promises';
 import { join, relative, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { MANAGER_VERSION } from './core.mjs';
+import { testLocalAiConnection } from './ai.mjs';
 import { ManagerStore, defaultBackupsDir } from './store.mjs';
 import { RemoteInstance } from './remote.mjs';
 import { LocalFolder } from './localFolder.mjs';
 import { TaskQueue } from './tasks.mjs';
 import { handleCatalogRoutes } from './routes-catalog.mjs';
+import { handleLyricsRoutes } from './routes-lyrics.mjs';
 import { handleOpsRoutes } from './routes-ops.mjs';
 
 const DEFAULT_STATIC_DIR = resolve(fileURLToPath(new URL('./web/', import.meta.url)));
@@ -93,10 +95,12 @@ export async function createManagerServer({
 
     try {
       if (url.pathname === '/api/state' && method === 'GET') {
-        const [instances, cfProfiles, lastInstanceId] = await Promise.all([
+        const [instances, cfProfiles, lastInstanceId, aiConfig, ingestPrefs] = await Promise.all([
           store.listInstances(),
           store.listCfProfiles(),
           store.getLastInstanceId(),
+          store.getAiConfig(),
+          store.getIngestPrefs(),
         ]);
         const activeInstance = session ? instances.find((i) => i.id === session.instanceId) || null : null;
         return json(response, 200, {
@@ -109,7 +113,30 @@ export async function createManagerServer({
           hasActiveTasks: session ? tasks.hasActive(session.instanceId) : false,
           instances,
           cfProfiles,
+          aiConfig,
+          ingestPrefs,
         });
+      }
+
+      if (url.pathname === '/api/ai/config' && method === 'POST') {
+        const result = await store.saveAiConfig(await readJson(request));
+        return json(response, 200, result);
+      }
+      if (url.pathname === '/api/ai/test' && method === 'POST') {
+        const body = await readJson(request);
+        const saved = await store.getAiConfig();
+        const config = {
+          provider: body.provider || saved.provider,
+          baseUrl: body.baseUrl !== undefined ? body.baseUrl : saved.baseUrl,
+          model: body.model !== undefined ? body.model : saved.model,
+        };
+        const apiKey = body.apiKey ? String(body.apiKey).trim() : (saved.savedApiKey ? await store.getAiApiKey() : '');
+        const result = await testLocalAiConnection({ config, apiKey, fetchImpl });
+        return json(response, 200, result);
+      }
+      if (url.pathname === '/api/ingest/prefs' && method === 'POST') {
+        const ingestPrefs = await store.saveIngestPrefs(await readJson(request));
+        return json(response, 200, { ingestPrefs });
       }
 
       if (url.pathname === '/api/instances' && method === 'GET') {
@@ -165,7 +192,6 @@ export async function createManagerServer({
           username,
           password,
           rememberPassword: body.rememberPassword !== false,
-          setupSecret: body.setupSecret || undefined,
           cfProfileId: body.cfProfileId !== undefined ? body.cfProfileId : target?.cfProfileId,
         });
         await store.setLastInstanceId(saved.profile.id);
@@ -189,7 +215,6 @@ export async function createManagerServer({
       }
 
       if (url.pathname === '/api/disconnect' && method === 'POST') {
-        await store.setLastInstanceId(saved.profile.id);
         if (session) await retireSession(session, token);
         return json(response, 200, { ok: true }, {
           'Set-Cookie': 'ft_manager=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0',
@@ -212,6 +237,11 @@ export async function createManagerServer({
           request, response, url, session, store, tasks, json, readJson,
         });
         if (handledCatalog) return;
+
+        const handledLyrics = await handleLyricsRoutes({
+          request, response, url, session, store, tasks, fetchImpl, json, readJson,
+        });
+        if (handledLyrics) return;
 
         const handledOps = await handleOpsRoutes({
           request, response, url, session, store, tasks, json, readJson, fetchImpl, backupsRoot,
@@ -241,7 +271,7 @@ export async function createManagerServer({
         'X-Content-Type-Options': 'nosniff',
         'X-Frame-Options': 'DENY',
         'Referrer-Policy': 'no-referrer',
-        'Content-Security-Policy': "default-src 'self'; img-src 'self' blob: https: data:; media-src 'self' blob:; style-src 'self'; script-src 'self'; connect-src 'self'",
+        'Content-Security-Policy': "default-src 'self'; img-src 'self' blob: https: data:; media-src 'self' blob:; style-src 'self' 'unsafe-inline'; script-src 'self'; connect-src 'self'",
       });
       response.end(bytes);
     } catch (error) {

@@ -94,12 +94,102 @@ export const LANG_OPTIONS = [
   ['en', '英语'],
   ['ja', '日语'],
   ['ko', '韩语'],
-  ['yue', '粤语'],
+  ['instrumental', '纯音乐'],
   ['other', '其他'],
 ];
 
+export function langLabel(code) {
+  if (!code) return '—';
+  const hit = LANG_OPTIONS.find(([v]) => v === code);
+  return hit ? hit[1] : code;
+}
+
+const SOURCE_LABELS = Object.freeze({
+  local: '本地源',
+  youtube: 'YouTube Music',
+  kugou: '酷狗音乐',
+  'local-file': '本机文件',
+});
+const SOURCE_SHORT = Object.freeze({
+  local: '本地',
+  youtube: 'YT Music',
+  kugou: '酷狗',
+  'local-file': '本机',
+});
+let sourceRegistry = [];
+
+export function setSourceRegistry(list) {
+  sourceRegistry = Array.isArray(list) ? list.filter((s) => s && s.id) : [];
+}
+
+export function sourceInfo(source) {
+  const id = source || 'local';
+  return sourceRegistry.find((s) => s.id === id) || {
+    id,
+    label: SOURCE_LABELS[id] || id,
+    isExternal: id !== 'local',
+    enabled: true,
+  };
+}
+
+export function isLocalSource(source) {
+  return !source || source === 'local';
+}
+
 export function sourceLabel(source) {
-  if (source === 'youtube') return 'YouTube Music';
-  if (source === 'local') return '本地源';
-  return source || '本地源';
+  const id = source || 'local';
+  return sourceInfo(id).label || SOURCE_LABELS[id] || id || '本地源';
+}
+
+export function sourceShortLabel(source) {
+  const id = source || 'local';
+  if (SOURCE_SHORT[id]) return SOURCE_SHORT[id];
+  const label = sourceInfo(id).label || id;
+  return String(label).slice(0, 4);
+}
+
+export function sourceBadgeHtml(source) {
+  const id = source || 'local';
+  const info = sourceInfo(id);
+  const disabled = info.enabled === false;
+  return `<span class="source-pill${disabled ? ' is-disabled' : ''}" data-source="${esc(id)}"${disabled ? ' title="该音源已停用，曲库数据仍保留"' : ''}>${esc(sourceShortLabel(id))}</span>`;
+}
+
+const AVAILABILITY_LABELS = Object.freeze({
+  source_disabled: '已停用',
+  auth_expired: '授权过期',
+  temporarily_unavailable: '暂不可用',
+  deleted: '已删除',
+});
+
+export function availabilityLabel(status) {
+  if (!status || status === 'available') return '';
+  return AVAILABILITY_LABELS[status] || String(status);
+}
+
+export function coverThumbHtml({ src, id = '', attr = '', title = '点击试听', size = 'md', round = false }) {
+  const cls = ['cover-play-wrap', size === 'sm' ? 'cover-sm' : '', round ? 'round' : ''].filter(Boolean).join(' ');
+  const dataAttr = attr && id ? ` ${attr}="${esc(id)}"` : '';
+  const playOverlay = attr && id ? '<span class="cover-play-overlay">▶</span>' : '';
+  return `
+    <span class="${cls}"${dataAttr}${attr && id ? ` title="${esc(title)}"` : ''}>
+      ${src ? `<img src="${esc(src)}" loading="lazy" referrerpolicy="no-referrer" alt="" />` : '<span class="cover-fallback">♪</span>'}
+      ${playOverlay}
+    </span>`;
+}
+
+export function formatDateTime(value) {
+  if (!value) return '—';
+  const d = new Date(value);
+  if (Number.isNaN(d.getTime())) return String(value);
+  const pad = (n) => String(n).padStart(2, '0');
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
+}
+
+export function taskStatusMeta(status) {
+  if (status === 'running') return { label: '运行中', cls: 'running' };
+  if (status === 'completed') return { label: '已完成', cls: 'ok' };
+  if (status === 'failed') return { label: '失败', cls: 'danger' };
+  if (status === 'cancelled') return { label: '已取消', cls: 'warn' };
+  return { label: status || '未知', cls: '' };
 }

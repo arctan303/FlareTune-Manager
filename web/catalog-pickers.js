@@ -1,4 +1,4 @@
-import { api, apiUpload, coverSrc, esc, toast } from './api.js';
+import { api, apiUpload, coverSrc, esc, isLocalSource, sourceShortLabel, toast } from './api.js';
 
 /**
  * Reusable cover editor widget (supports local & third-party tracks).
@@ -93,7 +93,7 @@ export function mountSingleEntityPicker(container, {
     const trimmed = query.trim();
     const rows = results.map((item) => {
       const label = item.displayName || item.title || item.name || item.id;
-      const sub = [item.source === 'youtube' ? 'YT' : '本地', item.artist || '', item.year || ''].filter(Boolean).join(' · ');
+      const sub = [sourceShortLabel(item.source), item.artist || '', item.year || ''].filter(Boolean).join(' · ');
       return `
         <button type="button" class="picker-option" data-id="${esc(item.id)}" data-name="${esc(label)}">
           <span>${esc(label)}</span>
@@ -101,7 +101,7 @@ export function mountSingleEntityPicker(container, {
         </button>
       `;
     }).join('');
-    const createBtn = allowCreate && source !== 'youtube' && trimmed
+    const createBtn = allowCreate && isLocalSource(source) && trimmed
       ? `<button type="button" class="picker-option picker-create" data-create="${esc(trimmed)}">+ ${createLabel}「${esc(trimmed)}」</button>`
       : '';
     dd.innerHTML = rows + createBtn || '<div class="muted" style="padding:8px 10px;font-size:12px;">未找到匹配项</div>';

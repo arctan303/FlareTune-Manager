@@ -83,3 +83,33 @@ export async function measureRemoteTrack(remote, track, { ffmpeg = defaultFfmpeg
     await rmdir(dir).catch(() => {});
   }
 }
+
+/**
+ * Crop a YouTube thumbnail (4:3 letterboxed sddefault/hqdefault or 16:9 maxresdefault)
+ * into a clean 1:1 square JPEG without black bars using FFmpeg.
+ */
+export async function cropSquareJpeg(inputBuffer, { letterboxed43 = false, ffmpeg = defaultFfmpegPath(), signal } = {}) {
+  const dir = await mkdtemp(join(tmpdir(), 'ft-manager-cover-'));
+  const inFile = join(dir, 'in.jpg');
+  const outFile = join(dir, 'out.jpg');
+  const { writeFile, readFile } = await import('node:fs/promises');
+  try {
+    await writeFile(inFile, inputBuffer);
+    // 4:3 YouTube thumbs (640x480 / 480x360) have 12.5% black bars top & bottom (active height = ih*3/4).
+    const vf = letterboxed43
+      ? 'crop=min(iw\\,ih*3/4):min(iw\\,ih*3/4):(iw-ow)/2:(ih-oh)/2'
+      : 'crop=min(iw\\,ih):min(iw\\,ih):(iw-ow)/2:(ih-oh)/2';
+    await exec(ffmpeg, [
+      '-nostdin', '-hide_banner', '-y', '-i', inFile,
+      '-vf', vf, '-q:v', '2', outFile,
+    ], { windowsHide: true, timeout: 15000, signal });
+    const out = await readFile(outFile);
+    return out.length > 512 ? out : inputBuffer;
+  } catch {
+    return inputBuffer;
+  } finally {
+    await rm(inFile, { force: true }).catch(() => {});
+    await rm(outFile, { force: true }).catch(() => {});
+    await rmdir(dir).catch(() => {});
+  }
+}

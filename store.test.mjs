@@ -48,7 +48,6 @@ test('ManagerStore isolates instance credentials and shares/isolates Cloudflare 
       baseUrl: 'https://tune.example.com',
       username: 'admin',
       password: 'prod-password',
-      setupSecret: 'prod-setup',
       cfProfileId: cfMain.id,
       workerName: 'tune',
     });
@@ -71,8 +70,6 @@ test('ManagerStore isolates instance credentials and shares/isolates Cloudflare 
     // Instance secrets are strictly isolated
     assert.equal(await store.getInstanceSecret(prod.id, 'password'), 'prod-password');
     assert.equal(await store.getInstanceSecret(dev.id, 'password'), 'dev-password');
-    assert.equal(await store.getInstanceSecret(prod.id, 'setupSecret'), 'prod-setup');
-    assert.equal(await store.getInstanceSecret(dev.id, 'setupSecret'), null);
 
     // Updating shared CF token updates it for both Prod and Dev, while Friend stays isolated
     await store.setCfSecret('MainCF', 'apiToken', 'cf-token-main-v2');
@@ -124,16 +121,6 @@ test('CLI manages instance secrets and Cloudflare tokens via --stdin without lea
     assert.equal(await store.getInstanceSecret(inst.id, 'password'), 'new-secret-pass');
     assert.doesNotMatch(out1.text(), /new-secret-pass/);
 
-    // Update setup secret via --stdin
-    const code2 = await runManagerCli(['secret', 'set', 'Production', '--setup-secret', '--stdin'], {
-      store,
-      stdin: Readable.from(['setup-key-999\n']),
-      stdout: captureStream().stream,
-      stderr: captureStream().stream,
-    });
-    assert.equal(code2, 0);
-    assert.equal(await store.getInstanceSecret(inst.id, 'setupSecret'), 'setup-key-999');
-
     // Update CF API token via --stdin
     const code3 = await runManagerCli(['cf', 'set', 'PrimaryCF', '--api-token', '--stdin'], {
       store,
@@ -147,14 +134,14 @@ test('CLI manages instance secrets and Cloudflare tokens via --stdin without lea
     // profile list and cf list print readiness badges without plaintext secrets
     const listOut = captureStream();
     await runManagerCli(['profile', 'list'], { store, stdout: listOut.stream, stderr: captureStream().stream });
-    assert.match(listOut.text(), /Production.*L1✓ L2✓ L3✓\(PrimaryCF\)/);
-    assert.doesNotMatch(listOut.text(), /new-secret-pass|setup-key-999|rotated-cf-token/);
+    assert.match(listOut.text(), /Production.*Admin✓ CF✓\(PrimaryCF\)/);
+    assert.doesNotMatch(listOut.text(), /new-secret-pass|rotated-cf-token/);
 
-    // Clear setup secret
-    await runManagerCli(['secret', 'clear', 'Production', '--setup-secret'], {
+    // Clear password
+    await runManagerCli(['secret', 'clear', 'Production', '--password'], {
       store, stdout: captureStream().stream, stderr: captureStream().stream,
     });
-    assert.equal(await store.getInstanceSecret(inst.id, 'setupSecret'), null);
+    assert.equal(await store.getInstanceSecret(inst.id, 'password'), null);
   } finally {
     await rm(dir, { recursive: true, force: true });
   }

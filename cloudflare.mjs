@@ -14,6 +14,21 @@ export class CloudflareApiError extends Error {
   }
 }
 
+function quoteIdent(name) {
+  return `"${String(name).replaceAll('"', '""')}"`;
+}
+
+function sqlLiteral(value) {
+  if (value === null || value === undefined) return 'NULL';
+  if (typeof value === 'number') return Number.isFinite(value) ? String(value) : 'NULL';
+  if (typeof value === 'boolean') return value ? '1' : '0';
+  if (Array.isArray(value)) {
+    const hex = Buffer.from(value).toString('hex');
+    return `X'${hex}'`;
+  }
+  return `'${String(value).replaceAll("'", "''")}'`;
+}
+
 export class CloudflareClient {
   constructor({ accountId, apiToken, fetchImpl = fetch } = {}) {
     if (!/^[0-9a-f]{32}$/i.test(String(accountId || '').trim())) {
@@ -132,30 +147,124 @@ export class CloudflareClient {
     });
   }
 
+  async exportD1LogicalSql(databaseId, { outputDir, label = 'backup', onProgress, signal } = {}) {
+    onProgress?.({ status: 'logical-schema', attempt: 1 });
+    const schemaRes = await this.queryD1(
+      databaseId,
+      "SELECT type, name, tbl_name, sql FROM sqlite_schema WHERE sql IS NOT NULL AND name NOT GLOB 'sqlite_*' AND name NOT GLOB '_cf_*' ORDER BY CASE type WHEN 'table' THEN 1 WHEN 'index' THEN 2 WHEN 'trigger' THEN 3 WHEN 'view' THEN 4 ELSE 5 END, name",
+    );
+    const items = schemaRes?.[0]?.results || [];
+    const ftsTables = new Set(
+      items
+        .filter((r) => r.type === 'table' && /^CREATE\s+VIRTUAL\s+TABLE/iu.test(String(r.sql || '').trim()))
+        .map((r) => r.name),
+    );
+    const isFtsShadow = (name) => {
+      for (const fts of ftsTables) {
+        if (name.startsWith(`${fts}_`) && ['_data', '_idx', '_content', '_docsize', '_config'].some((sfx) => name === `${fts}${sfx}`)) {
+          return true;
+        }
+      }
+      return false;
+    };
+
+    const lines = [
+      '-- FlareTune Manager Logical D1 SQL Backup (FTS5-compatible)',
+      `-- Database ID: ${databaseId}`,
+      `-- Exported At: ${new Date().toISOString()}`,
+      'PRAGMA foreign_keys=OFF;',
+      'BEGIN TRANSACTION;',
+      '',
+    ];
+
+    const dataTables = [];
+    for (const row of items) {
+      if (row.type === 'table') {
+        if (isFtsShadow(row.name)) continue;
+        lines.push(`${row.sql};`);
+        if (!ftsTables.has(row.name)) dataTables.push(row.name);
+      }
+    }
+    lines.push('');
+
+    let totalRows = 0;
+    for (let idx = 0; idx < dataTables.length; idx += 1) {
+      signal?.throwIfAborted();
+      const tbl = dataTables[idx];
+      onProgress?.({ status: `logical-table:${tbl} (${idx + 1}/${dataTables.length})`, attempt: idx + 1 });
+      let offset = 0;
+      const pageSize = 500;
+      while (true) {
+        signal?.throwIfAborted();
+        const pageRes = await this.queryD1(databaseId, `SELECT * FROM ${quoteIdent(tbl)} LIMIT ${pageSize} OFFSET ${offset}`);
+        const rows = pageRes?.[0]?.results || [];
+        if (!rows.length) break;
+        const cols = Object.keys(rows[0]);
+        const colSql = cols.map(quoteIdent).join(', ');
+        for (const r of rows) {
+          const vals = cols.map((c) => sqlLiteral(r[c])).join(', ');
+          lines.push(`INSERT INTO ${quoteIdent(tbl)} (${colSql}) VALUES (${vals});`);
+        }
+        totalRows += rows.length;
+        if (rows.length < pageSize) break;
+        offset += pageSize;
+      }
+    }
+    lines.push('');
+
+    for (const row of items) {
+      if (row.type !== 'table' && !isFtsShadow(row.tbl_name || '') && !isFtsShadow(row.name || '')) {
+        lines.push(`${row.sql};`);
+      }
+    }
+    for (const fts of ftsTables) {
+      lines.push(`INSERT INTO ${quoteIdent(fts)}(${quoteIdent(fts)}) VALUES('rebuild');`);
+    }
+    lines.push('COMMIT;', 'PRAGMA foreign_keys=ON;', '');
+
+    const sqlBytes = Buffer.from(lines.join('\n'), 'utf8');
+    const sha256 = createHash('sha256').update(sqlBytes).digest('hex');
+    await mkdir(outputDir, { recursive: true });
+    const stamp = new Date().toISOString().replaceAll(':', '-').replace(/\..+/u, '');
+    const safeLabel = String(label || 'backup').replace(/[^a-zA-Z0-9_-]/gu, '-').slice(0, 40);
+    const filename = `${safeLabel}_${stamp}.sql`;
+    const filePath = join(outputDir, filename);
+    await writeFile(filePath, sqlBytes, { mode: 0o600 });
+    return { filename, filePath, size: sqlBytes.length, sha256, createdAt: new Date().toISOString(), mode: 'logical-fts5', tables: dataTables.length, rows: totalRows };
+  }
+
   async exportD1Sql(databaseId, { outputDir, label = 'backup', onProgress, signal } = {}) {
     const id = encodeURIComponent(String(databaseId || '').trim());
     if (!id) throw new Error('请先配置 D1 数据库 ID。');
     let bookmark = null;
     let signedUrl = '';
-    for (let attempt = 0; attempt < 60; attempt += 1) {
-      signal?.throwIfAborted();
-      const body = { output_format: 'polling', ...(bookmark ? { current_bookmark: bookmark } : {}) };
-      const res = await this.request(`/accounts/${this.accountId}/d1/database/${id}/export`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(body),
-        signal,
-      });
-      onProgress?.({ status: res.status || 'active', attempt: attempt + 1 });
-      if (res.status === 'complete' && res.result?.signed_url) {
-        signedUrl = res.result.signed_url;
-        break;
+    try {
+      for (let attempt = 0; attempt < 60; attempt += 1) {
+        signal?.throwIfAborted();
+        const body = { output_format: 'polling', ...(bookmark ? { current_bookmark: bookmark } : {}) };
+        const res = await this.request(`/accounts/${this.accountId}/d1/database/${id}/export`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(body),
+          signal,
+        });
+        onProgress?.({ status: res.status || 'active', attempt: attempt + 1 });
+        if (res.status === 'complete' && res.result?.signed_url) {
+          signedUrl = res.result.signed_url;
+          break;
+        }
+        if (res.status === 'error') {
+          throw new Error(res.error || 'D1 导出失败。');
+        }
+        bookmark = res.at_bookmark || bookmark;
+        await new Promise((resolve) => setTimeout(resolve, 1000));
       }
-      if (res.status === 'error') {
-        throw new Error(res.error || 'D1 导出失败。');
+    } catch (err) {
+      if (/virtual tables|fts5/iu.test(String(err?.message || ''))) {
+        onProgress?.({ status: '检测到 FTS5 虚拟表，自动切换为全量逻辑 SQL 导出', attempt: 1 });
+        return this.exportD1LogicalSql(databaseId, { outputDir, label, onProgress, signal });
       }
-      bookmark = res.at_bookmark || bookmark;
-      await new Promise((resolve) => setTimeout(resolve, 1000));
+      throw err;
     }
     if (!signedUrl) throw new Error('D1 导出超时，请稍后重试。');
     const download = await this.fetch(signedUrl, { signal });

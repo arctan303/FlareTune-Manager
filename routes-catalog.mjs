@@ -1,9 +1,98 @@
+import { execFile } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { Readable } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
-import { AUDIO_TYPES, COVER_TYPES, WORKER_MAX_BYTES, findDuplicateTracks, mediaType, randomMediaId, tracksToCsv } from './core.mjs';
+import { promisify } from 'node:util';
+import {
+  AUDIO_TYPES, COVER_TYPES, WORKER_MAX_BYTES, findDuplicateTracks,
+  folderLanguage, mediaType, randomMediaId, tracksToCsv,
+} from './core.mjs';
+import { classifyTrackLanguages } from './ai.mjs';
 import { createR2DirectClient, uploadDirectToR2 } from './cloudflare.mjs';
 import { checkFfmpeg, measureAudioFile, measureRemoteTrack } from './loudness.mjs';
+
+const execFileAsync = promisify(execFile);
+
+const SOURCE_FALLBACK_LABELS = Object.freeze({
+  local: '本地源',
+  youtube: 'YouTube Music',
+  kugou: '酷狗音乐',
+});
+
+function buildSourceList(sourcesRes, extRes) {
+  const map = new Map();
+  map.set('local', {
+    id: 'local', label: SOURCE_FALLBACK_LABELS.local, isExternal: false,
+    enabled: true, status: 'ready', connected: true,
+  });
+  for (const ext of extRes?.extensions || []) {
+    if (!ext?.id) continue;
+    if (ext.kind && ext.kind !== 'source') continue;
+    map.set(ext.id, {
+      id: ext.id,
+      label: SOURCE_FALLBACK_LABELS[ext.id] || ext.id,
+      isExternal: ext.id !== 'local',
+      enabled: ext.enabled !== false && ext.status !== 'disabled',
+      status: ext.status || (ext.enabled === false ? 'disabled' : 'ready'),
+      connected: false,
+    });
+  }
+  for (const source of sourcesRes?.sources || []) {
+    if (!source?.id) continue;
+    const prev = map.get(source.id) || { id: source.id, isExternal: source.id !== 'local' };
+    map.set(source.id, {
+      ...prev,
+      id: source.id,
+      label: source.displayName || prev.label || SOURCE_FALLBACK_LABELS[source.id] || source.id,
+      isExternal: source.isExternal !== undefined ? Boolean(source.isExternal) : Boolean(prev.isExternal),
+      enabled: true,
+      status: source.status || prev.status || 'ready',
+      connected: source.connected !== false,
+    });
+  }
+  const rank = (s) => (s.id === 'local' ? 0 : (s.enabled ? 1 : 2));
+  return [...map.values()].sort((a, b) => rank(a) - rank(b) || a.id.localeCompare(b.id));
+}
+
+function filterTracksByLanguage(tracks, language) {
+  const target = String(language || '').trim().toLowerCase();
+  if (!target) return tracks;
+  return tracks.filter((t) => {
+    const lang = String(t.language || '').trim().toLowerCase();
+    if (target === '__unset__') return !lang;
+    return lang === target;
+  });
+}
+
+async function pickNativeFolder() {
+  if (process.platform === 'win32') {
+    const script = [
+      'Add-Type -AssemblyName System.Windows.Forms',
+      '$d = New-Object System.Windows.Forms.FolderBrowserDialog',
+      '$d.Description = "选择要扫描入库的本地音乐目录"',
+      '$d.UseDescriptionForTitle = $true',
+      '$d.ShowNewFolderButton = $false',
+      '$r = $d.ShowDialog()',
+      'if ($r -eq [System.Windows.Forms.DialogResult]::OK) { [Console]::OutputEncoding = [System.Text.Encoding]::UTF8; Write-Output $d.SelectedPath }',
+    ].join('; ');
+    const { stdout } = await execFileAsync('powershell.exe', ['-NoProfile', '-STA', '-Command', script], {
+      windowsHide: false,
+      timeout: 120000,
+    });
+    return String(stdout || '').trim();
+  }
+  if (process.platform === 'darwin') {
+    const { stdout } = await execFileAsync('osascript', ['-e', 'POSIX path of (choose folder with prompt "选择本地音乐目录")'], { timeout: 120000 });
+    return String(stdout || '').trim();
+  }
+  try {
+    const { stdout } = await execFileAsync('zenity', ['--file-selection', '--directory', '--title=选择本地音乐目录'], { timeout: 120000 });
+    return String(stdout || '').trim();
+  } catch {
+    const { stdout } = await execFileAsync('kdialog', ['--getexistingdirectory', process.env.HOME || '/'], { timeout: 120000 });
+    return String(stdout || '').trim();
+  }
+}
 
 function normalizeTrackUpdatePayload(id, input) {
   const isLocal = String(id).startsWith('trk_loc_');
@@ -71,12 +160,29 @@ export async function handleCatalogRoutes({ request, response, url, session, sto
   const path = url.pathname;
   const method = request.method;
 
+  if (path === '/api/catalog/sources' && method === 'GET') {
+    const [sourcesRes, extRes] = await Promise.all([
+      session.remote.listSources().catch(() => ({ sources: [] })),
+      session.remote.listExtensions().catch(() => ({ extensions: [] })),
+    ]);
+    return json(response, 200, { sources: buildSourceList(sourcesRes, extRes) });
+  }
+
   if (path === '/api/catalog/tracks' && method === 'GET') {
     const source = url.searchParams.get('source') || 'all';
     const q = url.searchParams.get('q') || '';
     const cursor = url.searchParams.get('cursor') || '';
-    const limit = Number(url.searchParams.get('limit') || 50);
+    const limit = Math.min(100, Math.max(1, Number(url.searchParams.get('limit') || 50)));
     const missingLoudness = url.searchParams.get('missingLoudness') === '1';
+    const language = (url.searchParams.get('language') || '').trim();
+    if (language) {
+      const { tracks: allTracks } = await session.remote.listAllTracks({ source, q, missingLoudness });
+      const filtered = filterTracksByLanguage(allTracks, language);
+      const offset = Math.max(0, Number(cursor) || 0);
+      const page = filtered.slice(offset, offset + limit);
+      const nextCursor = offset + limit < filtered.length ? String(offset + limit) : null;
+      return json(response, 200, { tracks: page, total: filtered.length, nextCursor });
+    }
     const data = await session.remote.listTracks({ source, q, cursor, limit, includeTotal: true, missingLoudness });
     return json(response, 200, data);
   }
@@ -85,7 +191,10 @@ export async function handleCatalogRoutes({ request, response, url, session, sto
     const source = url.searchParams.get('source') || 'all';
     const q = url.searchParams.get('q') || '';
     const format = url.searchParams.get('format') || 'csv';
-    const { tracks } = await session.remote.listAllTracks({ source, q });
+    const language = (url.searchParams.get('language') || '').trim();
+    const missingLoudness = url.searchParams.get('missingLoudness') === '1';
+    const { tracks: allTracks } = await session.remote.listAllTracks({ source, q, missingLoudness });
+    const tracks = filterTracksByLanguage(allTracks, language);
     if (format === 'json') {
       response.writeHead(200, {
         'Content-Type': 'application/json; charset=utf-8',
@@ -319,8 +428,10 @@ export async function handleCatalogRoutes({ request, response, url, session, sto
         total: 0,
       }, async (ctx) => {
         let after = '';
-        let checked = 0;
-        let updated = 0;
+        let inspected = 0;
+        let changed = 0;
+        let unresolved = 0;
+        let deferred = 0;
         let batch = 0;
         while (batch < 2000) {
           ctx.signal.throwIfAborted();
@@ -329,16 +440,29 @@ export async function handleCatalogRoutes({ request, response, url, session, sto
             limit: 6,
             recoverSource: Boolean(body.recoverSource),
           });
-          checked += Number(res.checked || 0);
-          updated += Number(res.updated || 0);
+          const batchInspected = Number(res.inspected ?? res.checked ?? 0);
+          const batchChanged = Number(res.changed ?? res.updated ?? 0);
+          const batchUnresolved = Number(res.unresolved ?? 0);
+          const batchDeferred = Number(res.deferred ?? 0);
+          inspected += batchInspected;
+          changed += batchChanged;
+          unresolved += batchUnresolved;
+          deferred += batchDeferred;
           batch += 1;
-          ctx.progress({ done: checked, succeeded: updated, total: checked });
-          if (res.updated) ctx.log(`第 ${batch} 批：已核验 ${checked} 首，更新 ${updated} 首`);
-          if (!res.hasMore || !res.nextAfter || res.nextAfter === after) break;
-          after = res.nextAfter;
+          ctx.progress({ done: inspected, succeeded: changed, skipped: unresolved, failed: deferred, total: inspected });
+          if (batchInspected > 0) {
+            ctx.log(`第 ${batch} 批：检查 ${batchInspected} 首，补全 ${batchChanged} 首${batchUnresolved ? `，未匹配 ${batchUnresolved}` : ''}${batchDeferred ? `，延后 ${batchDeferred}` : ''}`);
+          }
+          const nextCursor = res.next ?? res.nextAfter ?? null;
+          if (!nextCursor || nextCursor === after) break;
+          after = nextCursor;
         }
-        ctx.log(`核验完成：共检查 ${checked} 首，更新 ${updated} 首`);
-        return { checked, updated };
+        if (inspected === 0) {
+          ctx.log('核验完成：当前曲库没有缺失语种或缺失来源关联的待补全曲目。');
+        } else {
+          ctx.log(`核验完成：共检查 ${inspected} 首待补全曲目，成功更新 ${changed} 首，无法自动补全 ${unresolved} 首，延后 ${deferred} 首。`);
+        }
+        return { inspected, changed, unresolved, deferred };
       });
       return json(response, 202, { task });
     }
@@ -486,9 +610,22 @@ export async function handleCatalogRoutes({ request, response, url, session, sto
     return true;
   }
 
+  if (path === '/api/local/pick-folder' && method === 'POST') {
+    try {
+      const selected = await pickNativeFolder();
+      return json(response, 200, { path: selected || '', cancelled: !selected });
+    } catch (error) {
+      if (error?.code === 1 || /cancelled|canceled/iu.test(String(error?.message || ''))) {
+        return json(response, 200, { path: '', cancelled: true });
+      }
+      throw new Error(`无法打开系统目录选择器：${error.message}`);
+    }
+  }
+
   if (path === '/api/local/scan' && method === 'POST') {
     const { path: folderPath, checkDuplicates = true } = await readJson(request);
-    const scanned = await session.localFolder.scan(folderPath);
+    const prefs = await store.getIngestPrefs();
+    const scanned = await session.localFolder.scan(folderPath, prefs);
     let catalogTracks = [];
     if (checkDuplicates) {
       try {
@@ -499,7 +636,51 @@ export async function handleCatalogRoutes({ request, response, url, session, sto
       ...file,
       duplicates: checkDuplicates ? findDuplicateTracks(file, catalogTracks) : [],
     }));
-    return json(response, 200, { path: scanned.path, files, ffmpeg: await checkFfmpeg() });
+    return json(response, 200, { path: scanned.path, files, ffmpeg: await checkFfmpeg(), ingestPrefs: prefs });
+  }
+
+  if (path === '/api/local/remap-languages' && method === 'POST') {
+    const { paths = [], folderLangEnabled, folderLangMap } = await readJson(request);
+    const saved = await store.saveIngestPrefs({ folderLangEnabled, folderLangMap });
+    const mapped = {};
+    for (const item of paths) {
+      if (item?.id) {
+        mapped[item.id] = saved.folderLangEnabled ? (folderLanguage(item.path, saved.folderLangMap) || '') : '';
+      }
+    }
+    return json(response, 200, { ingestPrefs: saved, languages: mapped });
+  }
+
+  if (path === '/api/local/measure-loudness' && method === 'POST') {
+    const { ids = [] } = await readJson(request);
+    if (!Array.isArray(ids) || !ids.length) throw new Error('请先选择需要预测响度的文件。');
+    const ffmpeg = await checkFfmpeg();
+    if (!ffmpeg.available) throw new Error('本机未检测到 FFmpeg，无法测算响度。');
+    const results = {};
+    const errors = [];
+    for (const id of ids) {
+      try {
+        const file = await session.localFolder.get(id);
+        const measured = await measureAudioFile(file.path);
+        results[id] = {
+          trackGainDb: measured.trackGainDb,
+          trackPeak: measured.trackPeak,
+          integratedLufs: measured.integratedLufs,
+        };
+      } catch (err) {
+        errors.push({ id, error: err.message });
+      }
+    }
+    return json(response, 200, { results, errors });
+  }
+
+  if (path === '/api/ai/classify-languages' && method === 'POST') {
+    const { items = [] } = await readJson(request);
+    if (!Array.isArray(items) || !items.length) throw new Error('请先选择需要 AI 判断语种的曲目。');
+    const config = await store.getAiConfig();
+    const apiKey = config.savedApiKey ? await store.getAiApiKey() : '';
+    const results = await classifyTrackLanguages({ config, apiKey, items });
+    return json(response, 200, { results });
   }
 
   const localAudio = /^\/api\/local\/file\/([0-9a-f]{32})\/audio$/u.exec(path);
@@ -560,7 +741,12 @@ export async function handleCatalogRoutes({ request, response, url, session, sto
               throw new Error('超过 Worker 100 MB 上限，请配置 R2 S3 直传。');
             }
             let loudness = {};
-            if (measureLoudness) {
+            if (Number.isFinite(Number(item.trackGainDb))) {
+              loudness = {
+                trackGainDb: Number(item.trackGainDb),
+                ...(Number.isFinite(Number(item.trackPeak)) ? { trackPeak: Number(item.trackPeak) } : {}),
+              };
+            } else if (measureLoudness) {
               ctx.log(`计算响度：${item.title || file.path}`);
               const measured = await measureAudioFile(file.path, { signal: ctx.signal });
               if (Number.isFinite(measured.trackGainDb)) {

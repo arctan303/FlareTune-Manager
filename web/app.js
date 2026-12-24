@@ -1,4 +1,4 @@
-import { api, coverSrc, esc, formatDuration, setCsrf, sourceLabel, toast } from './api.js';
+import { api, coverSrc, esc, formatDuration, setCsrf, setSourceRegistry, sourceShortLabel, toast } from './api.js';
 import { createCatalogController } from './catalog.js';
 import { createOpsController } from './ops.js';
 import { createSettingsController } from './settings.js';
@@ -8,6 +8,7 @@ let currentView = 'catalog';
 let taskPollTimer = null;
 let autoConnectAttempted = false;
 let skipAutoConnect = false;
+let prevRunningTaskIds = new Set();
 
 // Theme
 const savedTheme = localStorage.getItem('ft_manager_theme') || (matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light');
@@ -17,12 +18,13 @@ function toggleTheme() {
   document.documentElement.dataset.theme = next;
   localStorage.setItem('ft_manager_theme', next);
 }
-document.getElementById('theme-toggle-btn')?.addEventListener('click', toggleTheme);
 
 // Centered Dialog helpers
-function openDialog(title, html) {
+function openDialog(title, html, opts = {}) {
   document.getElementById('modal-title').textContent = title;
   document.getElementById('modal-body').innerHTML = html;
+  const panel = document.querySelector('#modal-backdrop .modal-panel');
+  panel?.classList.toggle('modal-lg', opts.size === 'lg');
   document.getElementById('modal-backdrop').classList.remove('hidden');
 }
 function closeDialog() {
@@ -49,11 +51,12 @@ audioEl.volume = Number(volInput.value);
 
 function startPlayback({ url, title, artist, source, coverUrl }) {
   playerBar.classList.remove('hidden');
+  document.body.classList.add('player-open');
   document.getElementById('player-title').textContent = title || '未命名曲目';
   document.getElementById('player-artist').textContent = artist || '未知歌手';
   const badge = document.getElementById('player-source');
-  badge.textContent = source;
-  badge.className = `source-pill ${source === 'YouTube Music' ? 'youtube' : ''}`;
+  badge.textContent = sourceShortLabel(source);
+  badge.className = 'source-pill';
   const cover = document.getElementById('player-cover');
   if (coverUrl) { cover.src = coverUrl; cover.classList.remove('hidden'); }
   else { cover.classList.add('hidden'); }
@@ -84,6 +87,7 @@ document.getElementById('player-close-btn')?.addEventListener('click', () => {
   audioEl.pause();
   audioEl.removeAttribute('src');
   playerBar.classList.add('hidden');
+  document.body.classList.remove('player-open');
 });
 
 // Bottom-left Instance Switcher Popover
@@ -98,6 +102,7 @@ function togglePopover() {
   const opening = popover.classList.contains('hidden');
   if (!opening) return closePopover();
   const { instances, activeInstance } = appState;
+  const isDark = document.documentElement.dataset.theme === 'dark';
   popover.innerHTML = `
     <div class="popover-label">切换实例</div>
     ${instances.map((inst) => `
@@ -107,8 +112,11 @@ function togglePopover() {
       </button>
     `).join('')}
     <div class="popover-sep"></div>
-    <button type="button" class="popover-item" id="pop-open-settings">实例与凭据设置</button>
-    <button type="button" class="popover-item danger" id="pop-disconnect">断开当前连接</button>
+    <button type="button" class="popover-item" id="pop-toggle-theme">
+      <span>外观主题</span>
+      <span class="track-sub">${isDark ? '深色 → 浅色' : '浅色 → 深色'}</span>
+    </button>
+    <button type="button" class="popover-item danger" id="pop-disconnect">退出 / 断开当前实例</button>
   `;
   popover.classList.remove('hidden');
   switcherBtn?.setAttribute('aria-expanded', 'true');
@@ -118,15 +126,17 @@ function togglePopover() {
     closePopover();
     if (id !== activeInstance?.id) await switchInstance(id);
   }));
-  document.getElementById('pop-open-settings')?.addEventListener('click', () => {
+  document.getElementById('pop-toggle-theme')?.addEventListener('click', () => {
+    toggleTheme();
     closePopover();
-    openSettings('current');
   });
   document.getElementById('pop-disconnect')?.addEventListener('click', async () => {
     closePopover();
     skipAutoConnect = true;
     await api('/api/disconnect', { method: 'POST' });
     catalogCtrl.reset();
+    opsCtrl.reset();
+    settingsCtrl.reset();
     await refreshState();
   });
 }
@@ -140,6 +150,9 @@ async function switchInstance(instanceId, forceSwitch = false) {
     const res = await api('/api/connect', { method: 'POST', body: { instanceId, forceSwitch } });
     setCsrf(res.csrf);
     catalogCtrl.reset();
+    opsCtrl.reset();
+    settingsCtrl.reset();
+    prevRunningTaskIds.clear();
     toast(`已切换到实例「${res.instance.name}」`);
     await refreshState();
     await navigate('catalog');
@@ -161,21 +174,47 @@ const appContext = {
   switchInstance,
   toggleTheme,
   openSettings,
+  navigate,
+  setHash(hash) {
+    const clean = hash.startsWith('#') ? hash : `#${hash}`;
+    if (location.hash !== clean) history.replaceState(null, '', clean);
+  },
+  editTrack(trackOrId, onSaved) {
+    return catalogCtrl.openTrackEditor(trackOrId, onSaved);
+  },
+  editArtist(artistOrId, onSaved) {
+    return catalogCtrl.openArtistEditor(artistOrId, onSaved);
+  },
+  editAlbum(albumOrId, onSaved) {
+    return catalogCtrl.openAlbumEditor(albumOrId, onSaved);
+  },
   playRemoteTrack(track) {
+    const url = `/api/media/track/${encodeURIComponent(track.id)}`;
+    if (audioEl.src === new URL(url, location.href).href) {
+      if (audioEl.paused) audioEl.play().catch(() => toast('音频开始播放失败，请检查权限或文件格式。', 'error'));
+      else audioEl.pause();
+      return;
+    }
     startPlayback({
-      url: `/api/media/track/${encodeURIComponent(track.id)}`,
+      url,
       title: track.title,
       artist: track.artist,
-      source: sourceLabel(track.source),
+      source: track.source || 'local',
       coverUrl: coverSrc(track.coverUrl),
     });
   },
   playLocalFile(file) {
+    const url = `/api/local/file/${encodeURIComponent(file.id)}/audio`;
+    if (audioEl.src === new URL(url, location.href).href) {
+      if (audioEl.paused) audioEl.play().catch(() => toast('音频开始播放失败，请检查权限或文件格式。', 'error'));
+      else audioEl.pause();
+      return;
+    }
     startPlayback({
-      url: `/api/local/file/${encodeURIComponent(file.id)}/audio`,
+      url,
       title: file.title,
       artist: file.artist,
-      source: '本机文件',
+      source: 'local-file',
       coverUrl: file.hasCover ? `/api/local/file/${encodeURIComponent(file.id)}/cover` : '',
     });
   },
@@ -185,31 +224,49 @@ const catalogCtrl = createCatalogController(appContext);
 const opsCtrl = createOpsController(appContext);
 const settingsCtrl = createSettingsController(appContext);
 
-function openSettings(tab = 'current') {
-  currentView = 'settings';
-  closeDialog();
-  document.querySelectorAll('.nav-item').forEach((btn) => btn.classList.toggle('active', btn.dataset.view === 'settings'));
-  settingsCtrl.showSettings(tab);
-}
-
-async function navigate(view) {
-  currentView = view;
-  closeDialog();
-  closePopover();
+function syncSidebarActive(view) {
   document.querySelectorAll('.nav-item').forEach((btn) => {
     btn.classList.toggle('active', btn.dataset.view === view);
   });
+  document.getElementById('settings-shortcut-btn')?.classList.toggle('active', view === 'settings');
+  document.getElementById('sidebar-tasks-card')?.classList.toggle('active', view === 'tasks');
+}
+
+function openSettings(tab = 'current') {
+  currentView = 'settings';
+  closeDialog();
+  closePopover();
+  syncSidebarActive('settings');
+  appContext.setHash(`settings/${tab}`);
+  settingsCtrl.showSettings(tab);
+}
+
+function parseHashRoute() {
+  const raw = (location.hash || '').replace(/^#\/?/u, '').trim();
+  if (!raw) return { view: 'catalog', sub: '' };
+  const [view, sub = ''] = raw.split('/');
+  const valid = new Set(['catalog', 'ingest', 'db', 'worker', 'audit', 'tasks', 'settings']);
+  if (valid.has(view)) return { view, sub };
+  if (view === 'backups' || view === 'db-upgrade') return { view: 'db', sub: '' };
+  if (view === 'health') return { view: 'audit', sub: '' };
+  if (view === 'loudness') return { view: 'catalog', sub: 'loudness' };
+  return { view: 'catalog', sub: '' };
+}
+
+async function navigate(view, sub = '') {
+  currentView = view;
+  closeDialog();
+  closePopover();
+  syncSidebarActive(view);
+  appContext.setHash(sub ? `${view}/${sub}` : view);
   try {
-    if (view === 'catalog') await catalogCtrl.showCatalog();
+    if (view === 'catalog') await catalogCtrl.showCatalog(sub);
     else if (view === 'ingest') catalogCtrl.showIngest();
-    else if (view === 'loudness') await catalogCtrl.showLoudness();
-    else if (view === 'backups') await opsCtrl.showBackups();
-    else if (view === 'db-upgrade') await opsCtrl.showDbUpgrade();
+    else if (view === 'db') await opsCtrl.showDbMaintenance();
     else if (view === 'worker') await opsCtrl.showWorkerUpgrade();
-    else if (view === 'audit') await opsCtrl.showAudit();
-    else if (view === 'health') await opsCtrl.showHealth();
+    else if (view === 'audit') await opsCtrl.showAuditAndHealth();
     else if (view === 'tasks') await settingsCtrl.showTasks();
-    else if (view === 'settings') await settingsCtrl.showSettings('current');
+    else if (view === 'settings') await settingsCtrl.showSettings(sub || 'current');
   } catch (err) {
     document.getElementById('main-content').innerHTML = `<div class="form-error">${esc(err.message)}</div>`;
   }
@@ -218,16 +275,88 @@ async function navigate(view) {
 document.querySelectorAll('.nav-item').forEach((btn) => {
   btn.addEventListener('click', () => navigate(btn.dataset.view));
 });
+document.getElementById('settings-shortcut-btn')?.addEventListener('click', () => openSettings('current'));
+document.getElementById('sidebar-tasks-card')?.addEventListener('click', () => navigate('tasks'));
+
+function updateTaskDock(tasks) {
+  const card = document.getElementById('sidebar-tasks-card');
+  const titleEl = document.getElementById('task-dock-title');
+  const countEl = document.getElementById('task-dock-count');
+  const subEl = document.getElementById('task-dock-sub');
+  const trackEl = document.getElementById('task-dock-track');
+  const fillEl = document.getElementById('task-dock-fill');
+  if (!card) return;
+
+  const running = tasks.filter((t) => t.status === 'running');
+  const failed = tasks.filter((t) => t.status === 'failed');
+  card.classList.remove('is-running', 'has-error', 'is-done', 'is-idle');
+
+  if (running.length) {
+    const active = running[0];
+    const done = Number(active.done || 0);
+    const total = Number(active.total || 0);
+    const pct = total > 0 ? Math.min(100, Math.round((done / total) * 100)) : 35;
+    card.classList.add('is-running');
+    titleEl.textContent = active.title || '后台任务运行中';
+    countEl.textContent = total > 0 ? `${done}/${total}` : `${running.length} 进行中`;
+    subEl.textContent = running.length > 1 ? `另有 ${running.length - 1} 项任务排队中` : (active.logs?.at(-1)?.message || '正在处理…');
+    trackEl.classList.remove('hidden');
+    fillEl.style.width = `${pct}%`;
+    return;
+  }
+
+  trackEl.classList.add('hidden');
+  if (failed.length) {
+    const latestErr = failed[0];
+    card.classList.add('has-error');
+    titleEl.textContent = '任务队列异常';
+    countEl.textContent = `${failed.length} 项失败`;
+    subEl.textContent = latestErr.error || `${latestErr.title} 执行失败 · 点击查看`;
+    return;
+  }
+
+  if (tasks.length) {
+    const latest = tasks[0];
+    card.classList.add('is-done');
+    titleEl.textContent = '任务队列';
+    countEl.textContent = '已完成';
+    subEl.textContent = latest.title || '最近任务已完成';
+    return;
+  }
+
+  titleEl.textContent = '任务队列';
+  countEl.textContent = '空闲';
+  subEl.textContent = '暂无后台任务';
+  card.classList.add('is-idle');
+}
 
 async function refreshTasks() {
   if (!appState.loggedIn) return;
   try {
     const res = await api('/api/tasks');
-    appState.tasks = res.tasks || [];
-    const running = appState.tasks.filter((t) => t.status === 'running').length;
-    const badge = document.getElementById('tasks-badge');
-    badge.textContent = String(running);
-    badge.classList.toggle('hidden', running === 0);
+    const list = res.tasks || [];
+    const nowRunning = new Set(list.filter((t) => t.status === 'running').map((t) => t.id));
+    const justFinished = list.filter((t) => prevRunningTaskIds.has(t.id) && t.status !== 'running');
+    prevRunningTaskIds = nowRunning;
+
+    appState.tasks = list;
+    updateTaskDock(list);
+    if (currentView === 'tasks') settingsCtrl.syncTasks(list);
+
+    for (const task of justFinished) {
+      if (task.status === 'completed') {
+        toast(`后台任务已完成：${task.title}`);
+        if (currentView === 'db' && ['d1-backup', 'd1-migrate', 'backup', 'db-migrate'].includes(task.kind)) {
+          opsCtrl.showDbMaintenance({ silent: true }).catch(() => {});
+        } else if (currentView === 'catalog' && ['loudness-backfill', 'loudness', 'reconcile', 'ingest', 'lyrics-scrape'].includes(task.kind)) {
+          catalogCtrl.refreshActiveView().catch(() => {});
+        } else if (currentView === 'audit' && task.kind === 'recover-covers') {
+          opsCtrl.onRecoverCompleted();
+        }
+      } else if (task.status === 'failed') {
+        toast(`后台任务失败：${task.title}`, 'error');
+      }
+    }
   } catch { /* ignore polling error */ }
 }
 
@@ -259,6 +388,18 @@ document.getElementById('gate-connect-form')?.addEventListener('submit', async (
 
 async function refreshState() {
   const data = await api('/api/state');
+  if (data.loggedIn) {
+    try {
+      const srcRes = await api('/api/catalog/sources');
+      data.sources = srcRes.sources || [];
+    } catch {
+      data.sources = [];
+    }
+    setSourceRegistry(data.sources);
+  } else {
+    data.sources = [];
+    setSourceRegistry([]);
+  }
   appState = { ...appState, ...data };
   setCsrf(data.csrf);
   document.getElementById('version-badge').textContent = data.version || '1.1.0';
@@ -292,9 +433,8 @@ async function refreshState() {
   document.getElementById('active-instance-name').textContent = inst?.name || '已连接实例';
   document.getElementById('active-instance-host').textContent = inst?.baseUrl?.replace(/^https?:\/\//u, '') || '';
   document.getElementById('active-instance-dots').innerHTML = `
-    <span class="tier-dot on" title="L1 曲库已连接"></span>
-    <span class="tier-dot ${inst?.savedSetupSecret ? 'on' : ''}" title="L2 初始化 Key"></span>
-    <span class="tier-dot ${cf?.savedApiToken ? 'on' : ''}" title="L3 Cloudflare 原生"></span>
+    <span class="tier-dot on" title="管理员已连接"></span>
+    <span class="tier-dot ${cf?.savedApiToken ? 'on' : ''}" title="${cf?.savedApiToken ? 'Cloudflare 原生已就绪' : '未配置 Cloudflare 凭据'}"></span>
   `;
   if (!taskPollTimer) {
     taskPollTimer = setInterval(refreshTasks, 2500);
@@ -324,7 +464,8 @@ async function tryAutoConnect() {
     const res = await api('/api/connect', { method: 'POST', body: { instanceId: target.id } });
     setCsrf(res.csrf);
     await refreshState();
-    await navigate('catalog');
+    const route = parseHashRoute();
+    await navigate(route.view, route.sub);
     return true;
   } catch (err) {
     if (errBox) {
@@ -338,7 +479,8 @@ async function tryAutoConnect() {
 
 refreshState().then(async () => {
   if (appState.loggedIn) {
-    navigate('catalog');
+    const route = parseHashRoute();
+    navigate(route.view, route.sub);
   } else {
     await tryAutoConnect();
   }
