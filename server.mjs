@@ -282,7 +282,8 @@ export async function createManagerServer({
       const status = error?.upstreamStatus === 401 ? 401
         : error?.upstreamStatus === 403 ? 403
           : error?.upstreamStatus === 404 ? 404
-            : error?.upstreamStatus === 409 ? 409 : 400;
+            : error?.upstreamStatus === 409 ? 409
+              : error?.upstreamStatus === 422 ? 422 : 400;
       return json(response, status, {
         error: error?.message || '操作失败。',
         ...(error?.code ? { code: error.code } : {}),

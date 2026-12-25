@@ -19,6 +19,41 @@ const SOURCE_FALLBACK_LABELS = Object.freeze({
   kugou: '酷狗音乐',
 });
 
+const GROUP_ID_PATTERN = /^art_grp_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/iu;
+
+function isGroupArtistId(id) {
+  return GROUP_ID_PATTERN.test(String(id || ''));
+}
+
+function inferArtistSource(id, explicitSource, knownSourceIds = new Set()) {
+  if (explicitSource) return explicitSource;
+  const raw = String(id || '');
+  if (isGroupArtistId(raw)) return null;
+  if (raw.startsWith('art_loc_')) return 'local';
+  for (const sid of knownSourceIds) {
+    if (sid && sid !== 'local' && raw.startsWith(`art_${sid}_`)) return sid;
+  }
+  const match = /^art_([a-z0-9]+)_/iu.exec(raw);
+  if (match) return match[1].toLowerCase() === 'loc' ? 'local' : match[1].toLowerCase();
+  return 'local';
+}
+
+function normalizeGroupRecord(group, knownSourceIds) {
+  const members = (group.members || []).map((m) => ({
+    ...m,
+    source: inferArtistSource(m.id, m.source, knownSourceIds),
+  }));
+  const sources = [...new Set([
+    ...(Array.isArray(group.sources) ? group.sources : []),
+    ...members.map((m) => m.source),
+  ].filter(Boolean))];
+  return {
+    ...group,
+    sources,
+    members,
+  };
+}
+
 function buildSourceList(sourcesRes, extRes) {
   const map = new Map();
   map.set('local', {
@@ -40,10 +75,14 @@ function buildSourceList(sourcesRes, extRes) {
   for (const source of sourcesRes?.sources || []) {
     if (!source?.id) continue;
     const prev = map.get(source.id) || { id: source.id, isExternal: source.id !== 'local' };
+    const rawDisplay = String(source.displayName || '').trim();
+    const preferredLabel = (source.id === 'local' && (!rawDisplay || rawDisplay.toLowerCase() === 'local'))
+      ? SOURCE_FALLBACK_LABELS.local
+      : (rawDisplay || prev.label || SOURCE_FALLBACK_LABELS[source.id] || source.id);
     map.set(source.id, {
       ...prev,
       id: source.id,
-      label: source.displayName || prev.label || SOURCE_FALLBACK_LABELS[source.id] || source.id,
+      label: preferredLabel,
       isExternal: source.isExternal !== undefined ? Boolean(source.isExternal) : Boolean(prev.isExternal),
       enabled: true,
       status: source.status || prev.status || 'ready',
@@ -217,7 +256,7 @@ export async function handleCatalogRoutes({ request, response, url, session, sto
     return json(response, 200, await session.remote.listExtensions());
   }
 
-  // Artists CRUD (with resolved merge names + merge status filter)
+  // Artists CRUD (aligned with 1.1.0 /api/artist-groups + dynamic sources)
   if (path === '/api/catalog/artists' && method === 'GET') {
     const source = url.searchParams.get('source') || 'all';
     const q = url.searchParams.get('q') || '';
@@ -225,63 +264,41 @@ export async function handleCatalogRoutes({ request, response, url, session, sto
     const limit = Number(url.searchParams.get('limit') || 50);
     const mergeFilter = url.searchParams.get('merge') || 'all';
 
-    const [linkState, page] = await Promise.all([
-      session.remote.listArtistLinks().catch(() => ({ revision: 0, links: {} })),
+    const [groupState, sourcesRes, extRes, page] = await Promise.all([
+      session.remote.listArtistGroups(),
+      session.remote.listSources().catch(() => ({ sources: [] })),
+      session.remote.listExtensions().catch(() => ({ extensions: [] })),
       mergeFilter === 'merged'
         ? Promise.resolve({ artists: [], nextOffset: null })
         : session.remote.listArtists({ source, q, offset, limit }),
     ]);
 
-    const links = linkState.links || {};
-    const childrenByPrimary = new Map();
-    for (const [childId, primaryId] of Object.entries(links)) {
-      if (!childrenByPrimary.has(primaryId)) childrenByPrimary.set(primaryId, []);
-      childrenByPrimary.get(primaryId).push(childId);
-    }
-
-    const byId = new Map((page.artists || []).map((a) => [a.id, a]));
-    const idsToResolve = new Set();
-    if (mergeFilter === 'merged') {
-      for (const [childId, primaryId] of Object.entries(links)) {
-        idsToResolve.add(childId);
-        idsToResolve.add(primaryId);
-      }
-    } else {
-      for (const a of page.artists || []) {
-        if (links[a.id] && !byId.has(links[a.id])) idsToResolve.add(links[a.id]);
-        for (const cid of childrenByPrimary.get(a.id) || []) {
-          if (!byId.has(cid)) idsToResolve.add(cid);
-        }
+    const knownSourceIds = new Set(buildSourceList(sourcesRes, extRes).map((s) => s.id));
+    const allGroups = (groupState.groups || []).map((g) => normalizeGroupRecord(g, knownSourceIds));
+    const groupById = new Map(allGroups.map((g) => [g.id, g]));
+    const groupByMemberId = new Map();
+    for (const g of allGroups) {
+      for (const m of g.members || []) {
+        groupByMemberId.set(m.id, g);
       }
     }
-
-    const missingIds = [...idsToResolve].filter((id) => !byId.has(id));
-    for (let i = 0; i < missingIds.length; i += 20) {
-      const batch = missingIds.slice(i, i + 20);
-      const fetched = await Promise.all(batch.map((id) => session.remote.getArtist(id).catch(() => null)));
-      for (const item of fetched) {
-        if (item?.id) byId.set(item.id, item);
-      }
-    }
-
-    const labelOf = (id) => {
-      const a = byId.get(id);
-      return a ? (a.displayName || a.name || a.originalName || id) : id;
-    };
 
     const enrich = (a) => {
-      const primaryId = links[a.id] || null;
-      const childIds = childrenByPrimary.get(a.id) || [];
+      const isGroup = isGroupArtistId(a.id);
+      const group = isGroup ? (groupById.get(a.id) || null) : (groupByMemberId.get(a.id) || null);
+      const resolvedSource = isGroup ? null : inferArtistSource(a.id, a.source, knownSourceIds);
       return {
         ...a,
-        canonicalArtistId: primaryId || a.id,
-        canonicalArtistName: primaryId ? labelOf(primaryId) : null,
-        mergedChildren: childIds.map((cid) => ({
-          id: cid,
-          name: labelOf(cid),
-          source: byId.get(cid)?.source || (cid.startsWith('art_youtube_') ? 'youtube' : 'local'),
-        })),
-        mergeRole: primaryId ? 'child' : (childIds.length ? 'primary' : 'none'),
+        source: resolvedSource,
+        canonicalArtistId: group ? group.id : a.id,
+        groupId: group ? group.id : null,
+        groupName: group ? group.name : null,
+        groupAliases: group ? (group.aliases || []) : [],
+        groupCoverUrl: group ? (group.coverUrl || null) : null,
+        groupSources: group ? group.sources : [],
+        groupMembers: group ? group.members : [],
+        merged: Boolean(group),
+        mergeRole: isGroup ? 'group' : (group ? 'member' : 'none'),
       };
     };
 
@@ -290,38 +307,52 @@ export async function handleCatalogRoutes({ request, response, url, session, sto
     let nextOffset = page.nextOffset ?? null;
     if (mergeFilter === 'merged') {
       const needle = q.trim().toLowerCase();
-      mergedGroups = [...childrenByPrimary.entries()]
-        .map(([primaryId, childIds]) => {
-          const rawPrimary = byId.get(primaryId) || { id: primaryId, name: primaryId, source: primaryId.startsWith('art_youtube_') ? 'youtube' : 'local' };
-          const primary = enrich(rawPrimary);
-          const children = childIds
-            .map((cid) => byId.get(cid) || { id: cid, name: cid, source: cid.startsWith('art_youtube_') ? 'youtube' : 'local' })
-            .map(enrich);
-          return { primary, children };
-        })
-        .filter(({ primary, children }) => {
-          const allInGroup = [primary, ...children];
-          if (source !== 'all' && !allInGroup.some((a) => a.source === source)) return false;
+      mergedGroups = allGroups
+        .filter((g) => {
+          if (source !== 'all' && !g.sources.includes(source) && !g.members.some((m) => m.source === source)) {
+            return false;
+          }
           if (!needle) return true;
-          const hay = allInGroup
-            .flatMap((a) => [a.name, a.displayName, a.originalName, a.id, ...(a.aliases || [])])
-            .filter(Boolean).join(' ').toLowerCase();
+          const hay = [
+            g.id, g.name, ...(g.aliases || []),
+            ...g.members.flatMap((m) => [m.id, m.name, m.source]),
+          ].filter(Boolean).join(' ').toLowerCase();
           return hay.includes(needle);
         })
-        .sort((a, b) => (a.primary.displayName || a.primary.name).localeCompare(b.primary.displayName || b.primary.name));
-      list = mergedGroups.flatMap((g) => [g.primary, ...g.children]);
+        .sort((a, b) => String(a.name || a.id).localeCompare(String(b.name || b.id)));
+      list = mergedGroups.map((g) => ({
+        id: g.id,
+        name: g.name,
+        displayName: g.name,
+        aliases: g.aliases || [],
+        coverUrl: g.coverUrl || null,
+        photo: g.photo || null,
+        source: null,
+        sources: g.sources,
+        members: g.members,
+        groupId: g.id,
+        groupName: g.name,
+        groupSources: g.sources,
+        groupMembers: g.members,
+        canonicalArtistId: g.id,
+        merged: true,
+        mergeRole: 'group',
+        createdAt: g.createdAt,
+        updatedAt: g.updatedAt,
+      }));
       nextOffset = null;
     } else {
       list = (page.artists || []).map(enrich);
-      if (mergeFilter === 'unmerged') list = list.filter((a) => a.mergeRole === 'none');
+      if (mergeFilter === 'unmerged') list = list.filter((a) => !a.merged);
     }
 
     return json(response, 200, {
       artists: list,
       mergedGroups,
+      groups: allGroups,
       nextOffset,
-      mergeRevision: linkState.revision ?? 0,
-      mergedGroupCount: childrenByPrimary.size,
+      mergeRevision: groupState.revision ?? 0,
+      mergedGroupCount: allGroups.length,
     });
   }
   if (path === '/api/catalog/artists' && method === 'POST') {
@@ -330,21 +361,31 @@ export async function handleCatalogRoutes({ request, response, url, session, sto
   const artistDetailRoute = /^\/api\/catalog\/artists\/([\w-]+)\/detail$/u.exec(path);
   if (artistDetailRoute && method === 'GET') {
     const id = artistDetailRoute[1];
-    const [adminArtist, publicArtist] = await Promise.all([
-      session.remote.getArtist(id).catch(() => null),
+    const [adminArtist, publicArtist, photoWorkspace] = await Promise.all([
+      isGroupArtistId(id) ? Promise.resolve(null) : session.remote.getArtist(id).catch(() => null),
       session.remote.getArtistPublic(id).catch(() => null),
+      session.remote.getArtistPhotoWorkspace(id).catch(() => null),
     ]);
-    return json(response, 200, { artist: adminArtist, detail: publicArtist });
+    return json(response, 200, { artist: adminArtist, detail: publicArtist, photoWorkspace });
+  }
+  const artistPhotosRoute = /^\/api\/catalog\/artists\/([\w-]+)\/photos$/u.exec(path);
+  if (artistPhotosRoute && method === 'GET') {
+    return json(response, 200, await session.remote.getArtistPhotoWorkspace(artistPhotosRoute[1]));
   }
   const artistPhotoAutoRoute = /^\/api\/catalog\/artists\/([\w-]+)\/photo\/auto$/u.exec(path);
   if (artistPhotoAutoRoute && method === 'POST') {
-    return json(response, 200, await session.remote.autoArtistPhoto(artistPhotoAutoRoute[1]));
+    const body = await readJson(request).catch(() => ({}));
+    const expectedRevision = Number.isSafeInteger(body?.expectedRevision) && body.expectedRevision >= 0
+      ? body.expectedRevision
+      : undefined;
+    return json(response, 200, await session.remote.autoArtistPhoto(artistPhotoAutoRoute[1], { expectedRevision }));
   }
   const artistPhotoUploadRoute = /^\/api\/catalog\/artists\/([\w-]+)\/photo\/upload$/u.exec(path);
   if (artistPhotoUploadRoute && method === 'POST') {
     const contentType = String(request.headers['content-type'] || 'image/jpeg').split(';')[0].trim();
     if (!extFromCoverMime(contentType)) throw new Error('仅支持 JPG / PNG / WebP 格式图片。');
-    const expectedRevision = Number(url.searchParams.get('expectedRevision') || 0);
+    const rawRev = url.searchParams.get('expectedRevision');
+    const expectedRevision = rawRev !== null && /^\d+$/u.test(rawRev) ? Number(rawRev) : undefined;
     const bytes = await readRawBuffer(request, 8 * 1024 * 1024);
     if (!bytes.length) throw new Error('图片内容为空。');
     const result = await session.remote.uploadArtistPhoto(artistPhotoUploadRoute[1], {
@@ -379,43 +420,78 @@ export async function handleCatalogRoutes({ request, response, url, session, sto
     return json(response, 200, { album: await session.remote.updateAlbum(albumRoute[1], await readJson(request)) });
   }
 
-  // Artist Links / Merging
-  if (path === '/api/catalog/artist-links' && method === 'GET') {
-    return json(response, 200, await session.remote.listArtistLinks({ q: url.searchParams.get('q') || '' }));
+  // Artist Groups (1.1.0 /api/artist-groups*)
+  if (path === '/api/catalog/artist-groups' && method === 'GET') {
+    return json(response, 200, await session.remote.listArtistGroups());
   }
-  if (path === '/api/catalog/artist-links' && method === 'PUT') {
-    return json(response, 200, await session.remote.updateArtistLink(await readJson(request)));
+  if (path === '/api/catalog/artist-groups/candidates' && method === 'GET') {
+    const q = url.searchParams.get('q') || '';
+    const online = url.searchParams.get('online') === '1';
+    return json(response, 200, await session.remote.findArtistGroupCandidates({ q, online }));
   }
-  if (path === '/api/catalog/artist-links/batch-merge' && method === 'POST') {
-    const { canonicalArtistId, artistIds = [] } = await readJson(request);
-    if (!canonicalArtistId || !Array.isArray(artistIds) || !artistIds.length) {
-      throw new Error('请选择主歌手和至少一个待合并歌手。');
+  if (path === '/api/catalog/artist-groups' && method === 'POST') {
+    const body = await readJson(request);
+    const memberIds = Array.isArray(body.memberIds) ? [...new Set(body.memberIds.filter(Boolean))] : [];
+    if (memberIds.length < 2) {
+      return json(response, 400, { error: '新建总歌手至少需要选择 2 位成员。', code: 'INVALID_REQUEST' });
     }
-    let state = await session.remote.listArtistLinks();
-    let revision = state.revision;
-    const results = [];
-    for (const artistId of artistIds) {
-      if (artistId === canonicalArtistId) continue;
-      try {
-        const next = await session.remote.updateArtistLink({
-          artistId,
-          canonicalArtistId,
-          expectedRevision: revision,
-        });
-        revision = next.revision;
-        results.push({ artistId, ok: true });
-      } catch (error) {
-        results.push({ artistId, ok: false, error: error.message });
-        state = await session.remote.listArtistLinks().catch(() => state);
-        revision = state.revision;
-      }
+    const expectedRevision = Number.isSafeInteger(body.expectedRevision) && body.expectedRevision >= 0
+      ? body.expectedRevision
+      : (await session.remote.listArtistGroups()).revision;
+    const payload = {
+      memberIds,
+      expectedRevision,
+      ...(typeof body.name === 'string' && body.name.trim() ? { name: body.name.trim() } : {}),
+      ...(body.aliases !== undefined ? { aliases: body.aliases } : {}),
+    };
+    return json(response, 201, await session.remote.createArtistGroup(payload));
+  }
+  const artistGroupMemberRoute = /^\/api\/catalog\/artist-groups\/(art_grp_[0-9a-f-]{36})\/members\/([A-Za-z0-9_-]+)$/u.exec(path);
+  if (artistGroupMemberRoute && method === 'DELETE') {
+    const [, groupId, memberId] = artistGroupMemberRoute;
+    const body = await readJson(request).catch(() => ({}));
+    const expectedRevision = Number.isSafeInteger(body.expectedRevision) && body.expectedRevision >= 0
+      ? body.expectedRevision
+      : (await session.remote.listArtistGroups()).revision;
+    return json(response, 200, await session.remote.removeArtistGroupMember(groupId, memberId, { expectedRevision }));
+  }
+  const artistGroupMembersRoute = /^\/api\/catalog\/artist-groups\/(art_grp_[0-9a-f-]{36})\/members$/u.exec(path);
+  if (artistGroupMembersRoute && method === 'POST') {
+    const [, groupId] = artistGroupMembersRoute;
+    const body = await readJson(request);
+    if (!body.artistId) {
+      return json(response, 400, { error: '请选择要加入的歌手。', code: 'INVALID_REQUEST' });
     }
-    return json(response, 200, {
-      revision,
-      succeeded: results.filter((r) => r.ok).length,
-      failed: results.filter((r) => !r.ok).length,
-      results,
-    });
+    const expectedRevision = Number.isSafeInteger(body.expectedRevision) && body.expectedRevision >= 0
+      ? body.expectedRevision
+      : (await session.remote.listArtistGroups()).revision;
+    return json(response, 201, await session.remote.addArtistGroupMember(groupId, {
+      artistId: body.artistId,
+      expectedRevision,
+    }));
+  }
+  const artistGroupRoute = /^\/api\/catalog\/artist-groups\/(art_grp_[0-9a-f-]{36})$/u.exec(path);
+  if (artistGroupRoute) {
+    const [, groupId] = artistGroupRoute;
+    if (method === 'PATCH') {
+      const body = await readJson(request);
+      const expectedRevision = Number.isSafeInteger(body.expectedRevision) && body.expectedRevision >= 0
+        ? body.expectedRevision
+        : (await session.remote.listArtistGroups()).revision;
+      const payload = {
+        expectedRevision,
+        ...(body.name !== undefined ? { name: body.name } : {}),
+        ...(body.aliases !== undefined ? { aliases: body.aliases } : {}),
+      };
+      return json(response, 200, await session.remote.updateArtistGroup(groupId, payload));
+    }
+    if (method === 'DELETE') {
+      const body = await readJson(request).catch(() => ({}));
+      const expectedRevision = Number.isSafeInteger(body.expectedRevision) && body.expectedRevision >= 0
+        ? body.expectedRevision
+        : (await session.remote.listArtistGroups()).revision;
+      return json(response, 200, await session.remote.dissolveArtistGroup(groupId, { expectedRevision }));
+    }
   }
 
   if (path === '/api/catalog/reconcile' && method === 'POST') {

@@ -19,19 +19,19 @@
           </svg>
           <span>FlareTune Manager</span>
         </div>
-        <h1>多实例曲库与运维工作台</h1>
-        <p class="gate-sub">本地驱动，支持多实例隔离、全量曲库（歌曲/歌手/专辑/合并）治理、批量入库试听与 Cloudflare 原生维护。</p>
+        <h1>本地曲库管理与站点维护</h1>
+        <p class="gate-sub">在本机整理歌曲、歌手、专辑与歌词，支持本地文件夹批量入库、本机 AI 整理与 Cloudflare 备份维护。</p>
         <div id="gate-profiles" class="gate-profiles"></div>
       </section>
       <section class="gate-card">
         <h2>连接实例</h2>
         <form id="gate-connect-form" class="form-stack">
           <label class="field">
-            <span>实例名称</span>
-            <input type="text" name="name" placeholder="例如：生产站 / 开发站" required />
+            <span>站点备注名</span>
+            <input type="text" name="name" placeholder="例如：我的音乐站 / 开发站" required />
           </label>
           <label class="field">
-            <span>实例地址</span>
+            <span>站点网址</span>
             <input type="url" name="baseUrl" placeholder="https://tune.example.com" required />
           </label>
           <label class="field">
@@ -76,7 +76,7 @@
           <div class="nav-group">
             <div class="nav-group-title">维护</div>
             <button type="button" class="nav-item" data-view="db">数据库维护</button>
-            <button type="button" class="nav-item" data-view="worker">Worker 升级</button>
+            <button type="button" class="nav-item" data-view="worker">Worker 版本</button>
             <button type="button" class="nav-item" data-view="audit">巡检与状态</button>
           </div>
         </nav>

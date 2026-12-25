@@ -17,12 +17,29 @@ function extractCookies(response) {
   return single ? [single] : [];
 }
 
+function formatNetworkError(err) {
+  const code = String(err?.cause?.code || err?.code || '').toUpperCase();
+  const msg = String(err?.cause?.message || err?.message || '');
+  if (code === 'ENOTFOUND' || code === 'EAI_AGAIN' || /getaddrinfo|enotfound/iu.test(msg)) {
+    return '找不到该站点地址，请检查网址是否拼写正确。';
+  }
+  if (code === 'ECONNREFUSED' || /econnrefused/iu.test(msg)) {
+    return '无法连接到该服务器，请确认站点服务已启动且地址可访问。';
+  }
+  if (code === 'ETIMEDOUT' || code === 'UND_ERR_CONNECT_TIMEOUT' || code === 'UND_ERR_HEADERS_TIMEOUT' || err?.name === 'AbortError' || /timeout|timed out/iu.test(msg)) {
+    return '连接站点超时，请检查网络或代理设置后重试。';
+  }
+  if (/^CERT_|^ERR_TLS_|DEPTH_ZERO_SELF_SIGNED_CERT|UNABLE_TO_VERIFY_LEAF_SIGNATURE/iu.test(code) || /certificate|tls|ssl/iu.test(msg)) {
+    return 'HTTPS 证书校验失败，请检查站点证书是否有效。';
+  }
+  return '无法连接到该站点，请检查网址是否正确或网络是否通畅。';
+}
+
 export class RemoteInstance {
   constructor(baseUrl, fetchImpl = fetch) {
     this.base = targetUrl(baseUrl);
     this.fetch = fetchImpl;
     this.cookies = new Map();
-    this.csrfToken = '';
     this.account = null;
   }
 
@@ -54,17 +71,22 @@ export class RemoteInstance {
     if (isMutation) {
       headers.Origin = this.base;
       headers['X-Requested-With'] = 'FlareTune';
-      if (this.csrfToken) headers['X-CSRF-Token'] = this.csrfToken;
     }
     if (this.account?.accountId) {
       headers['X-FlareTune-Expected-Account'] = this.account.accountId;
     }
-    const response = await this.fetch(`${this.base}${path}`, {
-      ...options,
-      method,
-      headers,
-      redirect: 'manual',
-    });
+    let response;
+    try {
+      response = await this.fetch(`${this.base}${path}`, {
+        ...options,
+        method,
+        headers,
+        redirect: 'manual',
+      });
+    } catch (err) {
+      if (err instanceof RemoteInstanceError) throw err;
+      throw new RemoteInstanceError(formatNetworkError(err), { status: 0, code: 'NETWORK_ERROR' });
+    }
     this.captureCookies(response);
     return response;
   }
@@ -106,7 +128,6 @@ export class RemoteInstance {
     if (!data.authenticated || data.user?.role !== 'admin') {
       throw new RemoteInstanceError('需要管理员角色账号才能连接 FlareTune Manager。', { status: 403, code: 'FORBIDDEN' });
     }
-    this.csrfToken = data.csrfToken || '';
     this.account = data.user;
     return this.account;
   }
@@ -114,7 +135,6 @@ export class RemoteInstance {
   async refreshSession() {
     const data = await this.json('/api/auth/session');
     if (data.authenticated) {
-      this.csrfToken = data.csrfToken || this.csrfToken;
       this.account = data.user || this.account;
     }
     return data;
@@ -124,7 +144,6 @@ export class RemoteInstance {
     if (!this.account) return;
     await this.request('/api/auth/logout', { method: 'POST' }).catch(() => {});
     this.cookies.clear();
-    this.csrfToken = '';
     this.account = null;
   }
 
@@ -206,17 +225,41 @@ export class RemoteInstance {
     return this.json(`/api/artists/${encodeURIComponent(id)}`);
   }
 
-  async autoArtistPhoto(id) {
-    return this.json(`/api/artists/${encodeURIComponent(id)}/photos/automatic`, { method: 'POST' });
+  async getArtistPhotoWorkspace(id) {
+    return this.json(`/api/artists/${encodeURIComponent(id)}/photos`);
   }
 
-  async uploadArtistPhoto(id, { contentType, length, body, expectedRevision = 0 }) {
-    const query = Number.isFinite(Number(expectedRevision)) ? `?expectedRevision=${Number(expectedRevision)}` : '';
-    return this.json(`/api/artists/${encodeURIComponent(id)}/photos/upload${query}`, {
+  async resolveArtistPhotoRevision(id, expectedRevision) {
+    if (Number.isSafeInteger(expectedRevision) && expectedRevision >= 0) {
+      return expectedRevision;
+    }
+    const workspace = await this.getArtistPhotoWorkspace(id);
+    if (workspace?.managed === false) {
+      throw new RemoteInstanceError('该外源歌手尚未入库，无法固定写真。', { status: 404, code: 'ARTIST_NOT_MANAGED' });
+    }
+    if (!Number.isSafeInteger(workspace?.revision) || workspace.revision < 0) {
+      throw new RemoteInstanceError('无法读取歌手写真版本信息。', { status: 502, code: 'INVALID_PHOTO_WORKSPACE' });
+    }
+    return workspace.revision;
+  }
+
+  async autoArtistPhoto(id, { expectedRevision } = {}) {
+    const rev = await this.resolveArtistPhotoRevision(id, expectedRevision);
+    return this.json(`/api/artists/${encodeURIComponent(id)}/photos/automatic`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ expectedRevision: rev }),
+    });
+  }
+
+  async uploadArtistPhoto(id, { contentType, length, body, expectedRevision }) {
+    const rev = await this.resolveArtistPhotoRevision(id, expectedRevision);
+    return this.json(`/api/artists/${encodeURIComponent(id)}/photos/upload?expectedRevision=${rev}`, {
       method: 'PUT',
       headers: {
         'Content-Type': contentType,
         'Content-Length': String(length),
+        'X-FlareTune-Media-Size': String(length),
       },
       body,
       duplex: 'half',
@@ -270,16 +313,70 @@ export class RemoteInstance {
     });
   }
 
-  async listArtistLinks({ q = '' } = {}) {
-    const query = q ? `?q=${encodeURIComponent(q)}` : '';
-    return this.json(`/api/artists/links${query}`);
+  async listArtistGroups() {
+    return this.json('/api/artist-groups');
   }
 
-  async updateArtistLink({ artistId, canonicalArtistId, expectedRevision }) {
-    return this.json('/api/artists/links', {
-      method: 'PUT',
+  async findArtistGroupCandidates({ q = '', online = false } = {}) {
+    const params = new URLSearchParams();
+    if (String(q || '').trim()) params.set('q', String(q).trim());
+    if (online) params.set('online', '1');
+    const query = params.toString();
+    return this.json(`/api/artist-groups/candidates${query ? `?${query}` : ''}`);
+  }
+
+  async createArtistGroup({ memberIds, name, aliases, expectedRevision }) {
+    const ids = Array.isArray(memberIds) ? [...new Set(memberIds.filter(Boolean))] : [];
+    if (ids.length < 2) {
+      throw new RemoteInstanceError('新建总歌手至少需要选择 2 位成员。', { status: 400, code: 'INVALID_REQUEST' });
+    }
+    const payload = {
+      memberIds: ids,
+      expectedRevision,
+      ...(name !== undefined && String(name).trim() ? { name: String(name).trim() } : {}),
+      ...(aliases !== undefined ? { aliases } : {}),
+    };
+    return this.json('/api/artist-groups', {
+      method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ artistId, canonicalArtistId, expectedRevision }),
+      body: JSON.stringify(payload),
+    });
+  }
+
+  async updateArtistGroup(groupId, { expectedRevision, name, aliases }) {
+    const payload = {
+      expectedRevision,
+      ...(name !== undefined ? { name } : {}),
+      ...(aliases !== undefined ? { aliases } : {}),
+    };
+    return this.json(`/api/artist-groups/${encodeURIComponent(groupId)}`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
+  }
+
+  async addArtistGroupMember(groupId, { artistId, expectedRevision }) {
+    return this.json(`/api/artist-groups/${encodeURIComponent(groupId)}/members`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ artistId, expectedRevision }),
+    });
+  }
+
+  async removeArtistGroupMember(groupId, artistId, { expectedRevision }) {
+    return this.json(`/api/artist-groups/${encodeURIComponent(groupId)}/members/${encodeURIComponent(artistId)}`, {
+      method: 'DELETE',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ expectedRevision }),
+    });
+  }
+
+  async dissolveArtistGroup(groupId, { expectedRevision }) {
+    return this.json(`/api/artist-groups/${encodeURIComponent(groupId)}`, {
+      method: 'DELETE',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ expectedRevision }),
     });
   }
 
@@ -342,12 +439,13 @@ export class RemoteInstance {
     });
   }
 
-  async listLyricCandidates(trackId, body = {}) {
-    return this.json(`/api/tracks/${encodeURIComponent(trackId)}/lyrics/candidates`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(body),
-    });
+  async listLyricCandidates(trackId, { title, artist, source = 'all' } = {}) {
+    const params = new URLSearchParams();
+    if (title !== undefined && title !== null && String(title).trim()) params.set('title', String(title).trim());
+    if (artist !== undefined && artist !== null && String(artist).trim()) params.set('artist', String(artist).trim());
+    if (source && source !== 'all') params.set('source', String(source));
+    const query = params.toString();
+    return this.json(`/api/tracks/${encodeURIComponent(trackId)}/lyrics/candidates${query ? `?${query}` : ''}`);
   }
 
   async applyLyricCandidate(trackId, body) {

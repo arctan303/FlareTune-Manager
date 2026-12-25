@@ -1,6 +1,18 @@
 import { api, apiUpload, coverSrc, coverThumbHtml, esc, formatDuration, sourceBadgeHtml, sourceLabel, toast } from './api.js';
 import { mountSingleEntityPicker } from './catalog-pickers.js';
 
+const GROUP_ID_PATTERN = /^art_grp_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/iu;
+
+function isGroupArtistId(id) {
+  return GROUP_ID_PATTERN.test(String(id || ''));
+}
+
+function renderSourceBadges(sources = []) {
+  const list = [...new Set((Array.isArray(sources) ? sources : [sources]).filter(Boolean))];
+  if (!list.length) return '<span class="source-pill">总歌手</span>';
+  return list.map((s) => sourceBadgeHtml(s)).join(' ');
+}
+
 function parseAliases(raw) {
   return String(raw || '')
     .split(/[\n,，]+/u)
@@ -17,6 +29,7 @@ export function createEntityCatalogViews(app, renderCatalogTabs) {
     artistPageSize: 50,
     artists: [],
     mergedGroups: [],
+    groups: [],
     artistLoaded: false,
     artistHasNext: false,
     mergeRevision: 0,
@@ -44,14 +57,15 @@ export function createEntityCatalogViews(app, renderCatalogTabs) {
     const data = await api(`/api/catalog/artists?${params.toString()}`);
     state.artists = data.artists || [];
     state.mergedGroups = data.mergedGroups || [];
+    state.groups = data.groups || state.mergedGroups;
     state.artistLoaded = true;
     state.artistHasNext = data.nextOffset != null;
     state.mergeRevision = data.mergeRevision ?? 0;
-    state.mergedGroupCount = data.mergedGroupCount ?? 0;
+    state.mergedGroupCount = data.mergedGroupCount ?? state.groups.length;
     if (!keepSelection) state.selectedArtistIds.clear();
 
     const opt = document.querySelector('#artist-merge-filter option[value="merged"]');
-    if (opt) opt.textContent = `已合并分组（${state.mergedGroupCount} 组）`;
+    if (opt) opt.textContent = `已合并总歌手（${state.mergedGroupCount} 组）`;
     if (document.getElementById('artist-content')) renderArtistsBody();
     else renderArtistsShell();
   }
@@ -67,21 +81,352 @@ export function createEntityCatalogViews(app, renderCatalogTabs) {
     }
   }
 
-  async function unlinkArtist(childId, childName = '') {
-    if (!confirm(`确定将「${childName || childId}」移出合并分组？`)) return;
-    try {
-      const latest = await api('/api/catalog/artist-links');
-      await api('/api/catalog/artist-links', {
-        method: 'PUT',
-        body: { artistId: childId, canonicalArtistId: null, expectedRevision: latest.revision ?? state.mergeRevision },
+  async function fetchLatestGroups() {
+    const data = await api('/api/catalog/artist-groups');
+    state.mergeRevision = data.revision ?? state.mergeRevision;
+    state.groups = data.groups || [];
+    state.mergedGroupCount = state.groups.length;
+    return data;
+  }
+
+  async function findGroupById(groupId) {
+    const cached = state.mergedGroups.find((g) => g.id === groupId)
+      || state.groups.find((g) => g.id === groupId);
+    if (cached) return cached;
+    const data = await fetchLatestGroups();
+    return (data.groups || []).find((g) => g.id === groupId) || null;
+  }
+
+  function mountPhotoSection(container, targetId, { title = '歌手写真 / 头像', onUpdated } = {}) {
+    if (!container) return;
+    let photoRevision = 0;
+    let managed = false;
+    let loaded = false;
+
+    const renderStatus = (ws, errMsg = '') => {
+      if (errMsg) {
+        container.innerHTML = `
+          <div class="modal-section-title">${esc(title)}</div>
+          <div class="track-sub" style="color:var(--danger)">无法读取写真状态：${esc(errMsg)}</div>
+        `;
+        return;
+      }
+      const modeText = ws?.photo
+        ? (ws.mode === 'automatic' ? '自动匹配' : '手动固定')
+        : '暂无固定写真';
+      const note = !ws?.managed
+        ? '该外源歌手尚未入库，无法固定写真。'
+        : `当前状态：${modeText}（更换写真后立即生效，无需再点底部保存）`;
+      container.innerHTML = `
+        <div class="modal-section-title">${esc(title)}</div>
+        <div class="track-sub">${esc(note)}</div>
+        <div class="row-actions">
+          <button type="button" class="btn btn-sm photo-auto-btn" ${ws?.managed ? '' : 'disabled'}>自动获取高清写真</button>
+          <label class="btn btn-sm cover-upload-label${ws?.managed ? '' : ' disabled'}" style="${ws?.managed ? '' : 'opacity:0.5;pointer-events:none'}">
+            手动上传写真
+            <input type="file" class="photo-upload-input hidden" accept="image/jpeg,image/png,image/webp" ${ws?.managed ? '' : 'disabled'} />
+          </label>
+        </div>
+      `;
+
+      container.querySelector('.photo-auto-btn')?.addEventListener('click', async (e) => {
+        const btn = e.currentTarget;
+        btn.disabled = true;
+        btn.textContent = '获取中…';
+        try {
+          const res = await api(`/api/catalog/artists/${encodeURIComponent(targetId)}/photo/auto`, {
+            method: 'POST',
+            body: { expectedRevision: photoRevision },
+          });
+          photoRevision = Number(res?.revision ?? photoRevision);
+          managed = res?.managed !== false;
+          toast(res?.outcome === 'no_match' ? '未找到合适的横向高清写真。' : (res?.outcome === 'unchanged' ? '当前写真已是最新匹配结果。' : '已自动更新歌手写真。'));
+          renderStatus({ revision: photoRevision, managed, photo: res?.photo ?? ws?.photo, mode: res?.mode ?? ws?.mode });
+          if (state.artistLoaded) await loadArtists({ keepSelection: true });
+          if (onUpdated) onUpdated(res);
+        } catch (err) {
+          toast(err.message, 'error');
+          if (err.status === 409) await loadWorkspace();
+          else {
+            btn.disabled = !managed;
+            btn.textContent = '自动获取高清写真';
+          }
+        }
       });
-      toast('已撤销该歌手合并关联。');
+
+      container.querySelector('.photo-upload-input')?.addEventListener('change', async (e) => {
+        const file = e.target.files?.[0];
+        if (!file) return;
+        try {
+          toast('正在上传歌手写真…');
+          const res = await apiUpload(
+            `/api/catalog/artists/${encodeURIComponent(targetId)}/photo/upload?expectedRevision=${photoRevision}`,
+            file,
+          );
+          photoRevision = Number(res?.revision ?? photoRevision);
+          managed = res?.managed !== false;
+          toast('歌手写真已更新。');
+          renderStatus({ revision: photoRevision, managed, photo: res?.photo ?? ws?.photo, mode: res?.mode ?? 'manual' });
+          if (state.artistLoaded) await loadArtists({ keepSelection: true });
+          if (onUpdated) onUpdated(res);
+        } catch (err) {
+          toast(err.message, 'error');
+          if (err.status === 409) await loadWorkspace();
+        }
+      });
+    };
+
+    const loadWorkspace = async () => {
+      if (!loaded) {
+        container.innerHTML = `<div class="modal-section-title">${esc(title)}</div><div class="track-sub">正在读取写真状态…</div>`;
+      }
+      try {
+        const ws = await api(`/api/catalog/artists/${encodeURIComponent(targetId)}/photos`);
+        loaded = true;
+        photoRevision = Number(ws?.revision ?? 0);
+        managed = Boolean(ws?.managed);
+        renderStatus(ws);
+      } catch (err) {
+        loaded = true;
+        renderStatus(null, err.message);
+      }
+    };
+
+    loadWorkspace();
+  }
+
+  async function dissolveGroup(groupId, groupName = '', expectedRevision = null) {
+    if (!confirm(`确定解散总歌手「${groupName || groupId}」？解散后成员将恢复为独立单源身份，总歌手固定写真会被清除。`)) return false;
+    try {
+      const latest = Number.isSafeInteger(expectedRevision) ? { revision: expectedRevision } : await fetchLatestGroups();
+      const res = await api(`/api/catalog/artist-groups/${encodeURIComponent(groupId)}`, {
+        method: 'DELETE',
+        body: { expectedRevision: latest.revision ?? state.mergeRevision },
+      });
+      state.mergeRevision = res.revision ?? state.mergeRevision;
+      toast('已解散总歌手分组。');
       app.closeDialog();
       await loadArtists();
-    } catch (err) { toast(err.message, 'error'); }
+      return true;
+    } catch (err) {
+      toast(err.message, 'error');
+      return false;
+    }
+  }
+
+  async function removeMemberFromGroup(groupId, memberId, memberName = '', memberCount = 2, expectedRevision = null) {
+    const tip = memberCount <= 1
+      ? `「${memberName || memberId}」是该总歌手的最后一位成员，移出后将自动解散该分组。确定继续？`
+      : `确定将「${memberName || memberId}」移出该总歌手分组？（剩余 1 位成员时分组不会自动解散）`;
+    if (!confirm(tip)) return null;
+    try {
+      const latest = Number.isSafeInteger(expectedRevision) ? { revision: expectedRevision } : await fetchLatestGroups();
+      const res = await api(`/api/catalog/artist-groups/${encodeURIComponent(groupId)}/members/${encodeURIComponent(memberId)}`, {
+        method: 'DELETE',
+        body: { expectedRevision: latest.revision ?? state.mergeRevision },
+      });
+      state.mergeRevision = res.revision ?? state.mergeRevision;
+      toast(res.dissolved ? '已移出最后一位成员并解散总歌手分组。' : '已将该成员移出总歌手分组。');
+      if (state.artistLoaded) await loadArtists({ keepSelection: true });
+      return res;
+    } catch (err) {
+      toast(err.message, 'error');
+      return null;
+    }
+  }
+
+  async function openGroupDialog(group, onSaved) {
+    if (!group?.id) return toast('未找到对应的总歌手分组。', 'error');
+    let currentGroup = group;
+    let groupRevision = state.mergeRevision;
+
+    try {
+      const latest = await fetchLatestGroups();
+      groupRevision = latest.revision ?? groupRevision;
+      const fresh = (latest.groups || []).find((g) => g.id === group.id);
+      if (fresh) currentGroup = fresh;
+    } catch { /* fallback to passed snapshot */ }
+
+    const render = () => {
+      const members = currentGroup.members || [];
+      app.openDialog(`管理总歌手 · ${currentGroup.name}`, `
+        <form id="group-edit-form" class="form-stack">
+          <div class="dialog-entity-head" title="${esc(currentGroup.id)}">
+            ${coverThumbHtml({ src: coverSrc(currentGroup.coverUrl), round: true })}
+            <div style="min-width:0;flex:1">
+              <div class="track-title">${esc(currentGroup.name)} ${renderSourceBadges(currentGroup.sources)}</div>
+              <div class="track-sub">总歌手 · 共 ${members.length} 位成员</div>
+            </div>
+          </div>
+          <label class="field"><span>总歌手展示名</span><input name="name" value="${esc(currentGroup.name || '')}" required /></label>
+          <label class="field"><span>别名（逗号或换行分隔，用于搜索归并）</span><textarea name="aliases" placeholder="例如：周董, Jay Chou">${esc((currentGroup.aliases || []).join('\n'))}</textarea></label>
+
+          <div id="group-photo-section" class="modal-section"></div>
+
+          <div class="modal-section">
+            <div class="modal-section-title">分组内成员（${members.length} 位 · 加入或移出立即生效）</div>
+            <div class="merge-chip-list">
+              ${members.map((m) => `
+                <span class="merge-chip">
+                  ${esc(m.name || m.id)} ${sourceBadgeHtml(m.source)}
+                  <button type="button" class="dlg-remove-member" data-mid="${esc(m.id)}" data-mname="${esc(m.name || m.id)}" title="移出总歌手">✕</button>
+                </span>`).join('') || '<span class="track-sub">暂无成员</span>'}
+            </div>
+            <div class="toolbar-row" style="margin-top:6px">
+              <input type="search" id="dlg-group-cand-search" class="search-input" style="min-width:160px" placeholder="搜索要加入的歌手名、别名或 ID…" />
+              <label class="check-row" style="white-space:nowrap"><input type="checkbox" id="dlg-group-cand-online" /><span>联机搜外源</span></label>
+            </div>
+            <div id="dlg-group-candidates" class="form-stack" style="gap:6px"></div>
+          </div>
+
+          <div class="form-actions" style="justify-content:space-between">
+            <button type="button" id="group-dissolve-btn" class="btn btn-danger">解散总歌手</button>
+            <div style="display:flex;gap:8px">
+              <button type="button" id="group-cancel-btn" class="btn">取消</button>
+              <button type="submit" class="btn btn-primary">保存名称与别名</button>
+            </div>
+          </div>
+        </form>
+      `, { size: 'lg' });
+
+      mountPhotoSection(document.getElementById('group-photo-section'), currentGroup.id, {
+        title: '总歌手固定写真 / 头像',
+        onUpdated: async () => {
+          const fresh = await findGroupById(currentGroup.id).catch(() => null);
+          if (fresh) currentGroup = fresh;
+          if (onSaved) onSaved();
+        },
+      });
+
+      document.getElementById('group-cancel-btn')?.addEventListener('click', app.closeDialog);
+      document.getElementById('group-dissolve-btn')?.addEventListener('click', () => {
+        dissolveGroup(currentGroup.id, currentGroup.name, groupRevision);
+      });
+
+      document.querySelectorAll('.dlg-remove-member').forEach((btn) => {
+        btn.addEventListener('click', async () => {
+          const res = await removeMemberFromGroup(
+            currentGroup.id,
+            btn.dataset.mid,
+            btn.dataset.mname,
+            members.length,
+            groupRevision,
+          );
+          if (!res) return;
+          groupRevision = res.revision ?? groupRevision;
+          if (res.dissolved || !res.group) {
+            app.closeDialog();
+            if (onSaved) onSaved();
+            return;
+          }
+          currentGroup = res.group;
+          render();
+          if (onSaved) onSaved();
+        });
+      });
+
+      let timer = null;
+      const searchEl = document.getElementById('dlg-group-cand-search');
+      const onlineEl = document.getElementById('dlg-group-cand-online');
+      const candBox = document.getElementById('dlg-group-candidates');
+      const runSearch = async () => {
+        const q = searchEl?.value?.trim() || '';
+        if (!q) { candBox.innerHTML = ''; return; }
+        candBox.innerHTML = '<div class="track-sub">搜索候选中…</div>';
+        try {
+          const params = new URLSearchParams({ q });
+          if (onlineEl?.checked) params.set('online', '1');
+          const res = await api(`/api/catalog/artist-groups/candidates?${params.toString()}`);
+          if (Number.isSafeInteger(res?.revision)) groupRevision = res.revision;
+          const memberSet = new Set((currentGroup.members || []).map((m) => m.id));
+          const list = (res.candidates || []).filter((c) => !memberSet.has(c.id));
+          if (!list.length) {
+            candBox.innerHTML = '<div class="track-sub">未找到可加入的候选歌手。</div>';
+            return;
+          }
+          candBox.innerHTML = list.slice(0, 10).map((c) => {
+            const inOther = Boolean(c.groupId && c.groupId !== currentGroup.id);
+            return `
+              <div class="candidate-card" style="cursor:default">
+                <div style="flex:1;min-width:0">
+                  <div><strong>${esc(c.name || c.id)}</strong> ${sourceBadgeHtml(c.source)}${c.registered === false ? ' <span class="source-pill">在线未入库</span>' : ''}</div>
+                  <div class="track-sub">来自 ${esc(sourceLabel(c.source))}${inOther ? ' · 已属于其他总歌手' : ''}</div>
+                </div>
+                <button type="button" class="btn btn-sm do-add-member" data-id="${esc(c.id)}" ${inOther ? 'disabled' : ''}>${inOther ? '已在其他组' : '加入总歌手'}</button>
+              </div>
+            `;
+          }).join('');
+          candBox.querySelectorAll('.do-add-member').forEach((btn) => {
+            btn.addEventListener('click', async () => {
+              btn.disabled = true;
+              btn.textContent = '加入中…';
+              try {
+                const added = await api(`/api/catalog/artist-groups/${encodeURIComponent(currentGroup.id)}/members`, {
+                  method: 'POST',
+                  body: { artistId: btn.dataset.id, expectedRevision: groupRevision },
+                });
+                groupRevision = added.revision ?? groupRevision;
+                state.mergeRevision = groupRevision;
+                currentGroup = added.group || currentGroup;
+                toast('已加入总歌手分组。');
+                if (state.artistLoaded) await loadArtists({ keepSelection: true });
+                render();
+                if (onSaved) onSaved();
+              } catch (err) {
+                toast(err.message, 'error');
+                btn.disabled = false;
+                btn.textContent = '加入总歌手';
+              }
+            });
+          });
+        } catch (err) {
+          candBox.innerHTML = `<div class="track-sub" style="color:var(--danger)">${esc(err.message)}</div>`;
+        }
+      };
+      searchEl?.addEventListener('input', () => {
+        clearTimeout(timer);
+        timer = setTimeout(runSearch, 250);
+      });
+      onlineEl?.addEventListener('change', () => {
+        if (searchEl?.value?.trim()) runSearch();
+      });
+
+      document.getElementById('group-edit-form')?.addEventListener('submit', async (e) => {
+        e.preventDefault();
+        const fd = new FormData(e.currentTarget);
+        const name = String(fd.get('name') || '').trim();
+        const aliases = parseAliases(fd.get('aliases'));
+        if (!name) return toast('总歌手名称不能为空。', 'error');
+        try {
+          const updated = await api(`/api/catalog/artist-groups/${encodeURIComponent(currentGroup.id)}`, {
+            method: 'PATCH',
+            body: { name, aliases, expectedRevision: groupRevision },
+          });
+          groupRevision = updated.revision ?? groupRevision;
+          state.mergeRevision = groupRevision;
+          currentGroup = updated.group || currentGroup;
+          toast('总歌手信息已更新。');
+          app.closeDialog();
+          if (state.artistLoaded) await loadArtists({ keepSelection: true });
+          if (onSaved) onSaved();
+        } catch (err) {
+          toast(err.message, 'error');
+        }
+      });
+    };
+
+    render();
   }
 
   async function openArtistEditor(artistOrId, onSaved) {
+    const id = typeof artistOrId === 'string' ? artistOrId : artistOrId?.id;
+    if (isGroupArtistId(id)) {
+      const group = typeof artistOrId === 'object' && Array.isArray(artistOrId?.members)
+        ? artistOrId
+        : await findGroupById(id).catch(() => null);
+      if (!group) return toast('未找到对应的总歌手分组。', 'error');
+      return openGroupDialog(group, onSaved);
+    }
     let artist = typeof artistOrId === 'string'
       ? state.artists.find((a) => a.id === artistOrId) || null
       : artistOrId;
@@ -89,7 +434,7 @@ export function createEntityCatalogViews(app, renderCatalogTabs) {
       app.openDialog('加载歌手信息…', '<div class="empty-state">正在读取歌手详情…</div>');
       try {
         const res = await api(`/api/catalog/artists/${encodeURIComponent(artistOrId)}/detail`);
-        artist = res?.detail?.artist || res?.artist || null;
+        artist = res?.detail?.artist || res?.artist || res?.detail || null;
       } catch (err) {
         app.closeDialog();
         return toast(err.message, 'error');
@@ -103,58 +448,43 @@ export function createEntityCatalogViews(app, renderCatalogTabs) {
   }
 
   function openArtistDialog(artist, onSaved) {
+    if (isGroupArtistId(artist?.id)) return openGroupDialog(artist, onSaved);
     const isNew = !artist;
-    const isChild = !isNew && artist.mergeRole === 'child';
+    const inGroup = !isNew && Boolean(artist.groupId);
     const isLocal = isNew || artist.source === 'local';
-    let photoRevision = 0;
 
     app.openDialog(isNew ? '新建本地歌手' : `编辑歌手（${sourceLabel(artist.source)}）`, `
       <form id="artist-edit-form" class="form-stack">
         ${isNew
           ? '<label class="field"><span>原始歌手名</span><input name="name" required /></label>'
-          : `<div class="dialog-entity-head">
+          : `<div class="dialog-entity-head" title="${esc(artist.id)}">
               ${coverThumbHtml({ src: coverSrc(artist.coverUrl), round: true })}
               <div style="min-width:0;flex:1">
                 <div class="track-title">${esc(artist.displayName || artist.name)} ${sourceBadgeHtml(artist.source)}</div>
-                <div class="track-sub">原名：${esc(artist.originalName || artist.name)} · <code>${esc(artist.id)}</code></div>
+                <div class="track-sub">${artist.originalName && artist.originalName !== (artist.displayName || artist.name) ? `原名：${esc(artist.originalName)}` : `来自 ${esc(sourceLabel(artist.source))}`}</div>
               </div>
             </div>`}
-        ${isChild
-          ? `<div class="readonly-box">该歌手已并入主歌手「<strong>${esc(artist.canonicalArtistName || artist.canonicalArtistId)}</strong>」，外部统一展示主歌手名称。
-              <button type="button" id="dlg-unlink-self" class="btn btn-sm" style="margin-left:8px">撤销合并</button>
+        ${inGroup
+          ? `<div class="readonly-box">该歌手属于总歌手「<strong>${esc(artist.groupName || '总歌手')}</strong>」。
+              <button type="button" id="dlg-open-group" class="btn btn-sm" style="margin-left:8px">管理总歌手</button>
              </div>`
-          : `<label class="field"><span>展示名（留空使用原始名）</span><input name="displayName" value="${esc(artist?.displayName || '')}" /></label>`}
+          : ''}
+        <label class="field"><span>展示名（留空使用原始名）</span><input name="displayName" value="${esc(artist?.displayName || '')}" /></label>
         <label class="field"><span>别名（逗号或换行分隔，用于搜索与归并）</span><textarea name="aliases" placeholder="例如：周董, Jay Chou">${esc((artist?.aliases || []).join('\n'))}</textarea></label>
         ${isLocal ? `
           <label class="check-row">
             <input type="checkbox" name="defaultForName" ${artist?.defaultForName ? 'checked' : ''} />
             <span>设为同名本地歌手默认项</span>
           </label>` : ''}
-        ${!isNew && isLocal ? `
+        ${!isNew ? '<div id="artist-photo-section" class="modal-section"></div>' : ''}
+        ${!isNew && !inGroup ? `
           <div class="modal-section">
-            <div class="modal-section-title">本地歌手写真 / 头像</div>
-            <div class="row-actions">
-              <button type="button" id="artist-photo-auto" class="btn btn-sm">自动获取高清写真</button>
-              <label class="btn btn-sm cover-upload-label">
-                手动上传写真
-                <input type="file" id="artist-photo-upload" accept="image/jpeg,image/png,image/webp" class="hidden" />
-              </label>
+            <div class="modal-section-title">与另一位歌手合并为总歌手（新建至少 2 位成员）</div>
+            <div class="toolbar-row">
+              <input type="search" id="dlg-merge-search" class="search-input" style="min-width:160px" placeholder="输入歌手名、别名或 ID 搜索候选…" />
+              <label class="check-row" style="white-space:nowrap"><input type="checkbox" id="dlg-merge-online" /><span>联机搜外源</span></label>
             </div>
-          </div>` : ''}
-        ${!isNew && !isChild ? `
-          <div class="modal-section">
-            <div class="modal-section-title">合并其他歌手到此身份（支持跨页全局搜索）</div>
-            <input type="search" id="dlg-merge-search" placeholder="输入歌手名、别名或 ID 搜索合并候选…" />
             <div id="dlg-merge-candidates" class="form-stack" style="gap:6px"></div>
-            ${artist.mergedChildren?.length ? `
-              <div class="modal-section-title" style="margin-top:4px">已并入的来源（${artist.mergedChildren.length}）</div>
-              <div class="merge-chip-list">
-                ${artist.mergedChildren.map((c) => `
-                  <span class="merge-chip">
-                    ${esc(c.name)} ${sourceBadgeHtml(c.source)}
-                    <button type="button" class="dlg-unlink-child" data-cid="${esc(c.id)}" data-cname="${esc(c.name)}" title="撤销合并">✕</button>
-                  </span>`).join('')}
-              </div>` : ''}
           </div>` : ''}
         <div class="form-actions">
           <button type="button" id="artist-cancel-btn" class="btn">取消</button>
@@ -163,91 +493,72 @@ export function createEntityCatalogViews(app, renderCatalogTabs) {
       </form>
     `);
 
-    if (!isNew && isLocal) {
-      api(`/api/catalog/artists/${encodeURIComponent(artist.id)}/detail`)
-        .then((res) => { photoRevision = Number(res?.detail?.photoRevision || 0); })
-        .catch(() => {});
-      document.getElementById('artist-photo-auto')?.addEventListener('click', async (e) => {
-        const btn = e.currentTarget;
-        btn.disabled = true;
-        btn.textContent = '获取中…';
-        try {
-          await api(`/api/catalog/artists/${encodeURIComponent(artist.id)}/photo/auto`, { method: 'POST', body: {} });
-          toast('已自动更新歌手写真。');
-          if (state.artistLoaded) await loadArtists({ keepSelection: true });
-          if (onSaved) onSaved();
-        } catch (err) { toast(err.message, 'error'); }
-        btn.disabled = false;
-        btn.textContent = '自动获取高清写真';
-      });
-      document.getElementById('artist-photo-upload')?.addEventListener('change', async (e) => {
-        const file = e.target.files?.[0];
-        if (!file) return;
-        try {
-          toast('正在上传歌手写真…');
-          await apiUpload(`/api/catalog/artists/${encodeURIComponent(artist.id)}/photo/upload?expectedRevision=${photoRevision}`, file);
-          toast('歌手写真已更新。');
-          if (state.artistLoaded) await loadArtists({ keepSelection: true });
-          if (onSaved) onSaved();
-        } catch (err) { toast(err.message, 'error'); }
+    if (!isNew) {
+      mountPhotoSection(document.getElementById('artist-photo-section'), artist.id, {
+        title: '歌手写真 / 头像',
+        onUpdated: onSaved,
       });
     }
 
-    document.getElementById('dlg-unlink-self')?.addEventListener('click', () => unlinkArtist(artist.id, artist.displayName || artist.name));
-    document.querySelectorAll('.dlg-unlink-child').forEach((btn) => {
-      btn.addEventListener('click', () => unlinkArtist(btn.dataset.cid, btn.dataset.cname));
+    document.getElementById('dlg-open-group')?.addEventListener('click', async () => {
+      try {
+        const group = await findGroupById(artist.groupId);
+        if (!group) return toast('未找到对应的总歌手分组。', 'error');
+        openGroupDialog(group, onSaved);
+      } catch (err) {
+        toast(err.message, 'error');
+      }
     });
 
-    if (!isNew && !isChild) {
+    if (!isNew && !inGroup) {
       let mergeTimer = null;
       const searchEl = document.getElementById('dlg-merge-search');
+      const onlineEl = document.getElementById('dlg-merge-online');
       const candBox = document.getElementById('dlg-merge-candidates');
-      const runCandidateSearch = async (q) => {
-        const trimmed = q.trim();
+      const runCandidateSearch = async () => {
+        const trimmed = searchEl?.value?.trim() || '';
         if (!trimmed) { candBox.innerHTML = ''; return; }
         candBox.innerHTML = '<div class="track-sub">搜索中…</div>';
         try {
-          const res = await api(`/api/catalog/artist-links?q=${encodeURIComponent(trimmed)}`);
-          const list = (res.artists || []).filter((c) => c.id !== artist.id && (!c.canonicalArtistId || c.canonicalArtistId === c.id));
+          const params = new URLSearchParams({ q: trimmed });
+          if (onlineEl?.checked) params.set('online', '1');
+          const res = await api(`/api/catalog/artist-groups/candidates?${params.toString()}`);
+          const rev = res.revision ?? state.mergeRevision;
+          const list = (res.candidates || []).filter((c) => c.id !== artist.id);
           if (!list.length) {
             candBox.innerHTML = '<div class="track-sub">未找到可合并的候选歌手。</div>';
             return;
           }
-          candBox.innerHTML = list.slice(0, 8).map((c) => `
-            <div class="candidate-card" data-cand-id="${esc(c.id)}">
-              <div style="flex:1;min-width:0">
-                <div><strong>${esc(c.displayName || c.name)}</strong> ${sourceBadgeHtml(c.source)}</div>
-                <div class="track-sub" data-samples="${esc(c.id)}">点击查看代表作…</div>
+          candBox.innerHTML = list.slice(0, 8).map((c) => {
+            const busy = Boolean(c.groupId);
+            return `
+              <div class="candidate-card" style="cursor:default">
+                <div style="flex:1;min-width:0">
+                  <div><strong>${esc(c.name || c.id)}</strong> ${sourceBadgeHtml(c.source)}${c.registered === false ? ' <span class="source-pill">在线未入库</span>' : ''}</div>
+                  <div class="track-sub">来自 ${esc(sourceLabel(c.source))}${busy ? ' · 已属于其他总歌手' : ''}</div>
+                </div>
+                <button type="button" class="btn btn-sm do-quick-merge" data-id="${esc(c.id)}" data-name="${esc(c.name || c.id)}" data-rev="${rev}" ${busy ? 'disabled' : ''}>${busy ? '已在分组' : '合并建组'}</button>
               </div>
-              <button type="button" class="btn btn-sm do-quick-merge" data-id="${esc(c.id)}" data-name="${esc(c.displayName || c.name)}" data-source="${esc(c.source || 'local')}">并入当前</button>
-            </div>
-          `).join('');
-          candBox.querySelectorAll('.candidate-card').forEach((card) => {
-            card.addEventListener('click', async (ev) => {
-              if (ev.target.closest('.do-quick-merge')) return;
-              const cid = card.dataset.candId;
-              const sampleEl = card.querySelector(`[data-samples="${cid}"]`);
-              if (!sampleEl || sampleEl.dataset.loaded) return;
-              sampleEl.dataset.loaded = '1';
-              sampleEl.textContent = '加载代表作…';
-              try {
-                const detail = await api(`/api/catalog/artists/${encodeURIComponent(cid)}/detail`);
-                const songs = (detail?.detail?.tracks || []).slice(0, 3).map((t) => t.title);
-                sampleEl.textContent = songs.length ? `代表作：${songs.join(' / ')}` : '暂无关联曲目';
-              } catch { sampleEl.textContent = '无法读取代表作'; }
-            });
-          });
+            `;
+          }).join('');
           candBox.querySelectorAll('.do-quick-merge').forEach((btn) => {
             btn.addEventListener('click', async () => {
-              if (!confirm(`将「${btn.dataset.name}」并入主歌手「${artist.displayName || artist.name}」？`)) return;
+              const targetName = artist.displayName || artist.name;
+              if (!confirm(`将「${targetName}」与「${btn.dataset.name}」合并为总歌手？`)) return;
               try {
-                const resMerge = await api('/api/catalog/artist-links/batch-merge', {
+                const created = await api('/api/catalog/artist-groups', {
                   method: 'POST',
-                  body: { canonicalArtistId: artist.id, artistIds: [btn.dataset.id] },
+                  body: {
+                    memberIds: [artist.id, btn.dataset.id],
+                    name: targetName,
+                    expectedRevision: Number(btn.dataset.rev),
+                  },
                 });
-                toast(`已并入：成功 ${resMerge.succeeded}，失败 ${resMerge.failed}`);
-                btn.closest('.candidate-card')?.remove();
+                state.mergeRevision = created.revision ?? state.mergeRevision;
+                toast('已创建总歌手分组。');
                 if (state.artistLoaded) await loadArtists({ keepSelection: true });
+                if (created.group) openGroupDialog(created.group, onSaved);
+                else app.closeDialog();
               } catch (err) { toast(err.message, 'error'); }
             });
           });
@@ -255,7 +566,10 @@ export function createEntityCatalogViews(app, renderCatalogTabs) {
       };
       searchEl?.addEventListener('input', () => {
         clearTimeout(mergeTimer);
-        mergeTimer = setTimeout(() => runCandidateSearch(searchEl.value), 250);
+        mergeTimer = setTimeout(runCandidateSearch, 250);
+      });
+      onlineEl?.addEventListener('change', () => {
+        if (searchEl?.value?.trim()) runCandidateSearch();
       });
     }
 
@@ -265,10 +579,10 @@ export function createEntityCatalogViews(app, renderCatalogTabs) {
       const fd = new FormData(e.currentTarget);
       try {
         const body = {
+          displayName: String(fd.get('displayName') || '').trim(),
           aliases: parseAliases(fd.get('aliases')),
           ...(isLocal ? { defaultForName: fd.get('defaultForName') === 'on' } : {}),
         };
-        if (!isChild) body.displayName = String(fd.get('displayName') || '').trim();
         if (isNew) {
           body.name = String(fd.get('name') || '').trim();
           await api('/api/catalog/artists', { method: 'POST', body });
@@ -285,30 +599,33 @@ export function createEntityCatalogViews(app, renderCatalogTabs) {
     });
   }
 
-  function openMergeDialog(selectedList) {
-    const defaultPrimary = selectedList.find((a) => a.mergeRole === 'primary')?.id
-      || selectedList.find((a) => a.source === 'local')?.id
-      || selectedList[0]?.id;
-    app.openDialog(`合并 ${selectedList.length} 位歌手`, `
+  function openCreateGroupDialog(selectedList) {
+    if (selectedList.length < 2) {
+      return toast('新建总歌手至少需要选择 2 位成员。', 'error');
+    }
+    const alreadyGrouped = selectedList.filter((a) => a.merged || isGroupArtistId(a.id));
+    if (alreadyGrouped.length) {
+      return toast('所选歌手中已有属于总歌手的成员，请取消勾选或直接打开对应总歌手管理。', 'error');
+    }
+    const defaultName = (selectedList.find((a) => a.source === 'local') || selectedList[0]);
+    const initialName = defaultName?.displayName || defaultName?.name || '';
+    app.openDialog(`新建总歌手（${selectedList.length} 位成员）`, `
       <form id="artist-merge-form" class="form-stack">
-        <div class="track-sub">请选择保留哪一位作为<strong>主歌手（规范身份）</strong>，其余歌手将合并到该主歌手下（随时可撤销）：</div>
-        <div class="form-stack" style="gap:8px">
-          ${selectedList.map((a) => `
-            <label class="gate-profile-card" style="padding:10px 12px">
-              <span style="display:flex;align-items:center;gap:10px">
-                <input type="radio" name="primaryId" value="${esc(a.id)}" ${a.id === defaultPrimary ? 'checked' : ''} />
-                <span>
-                  <strong>${esc(a.displayName || a.name)}</strong>
-                  <span class="track-sub" style="display:block">${esc(a.id)}</span>
-                </span>
-              </span>
-              ${sourceBadgeHtml(a.source)}
-            </label>
-          `).join('')}
+        <div class="track-sub">合并后将在曲库中统一展示为一个总歌手，随时可增删成员、改名、更换写真或解散。</div>
+        <label class="field"><span>总歌手展示名</span><input name="name" value="${esc(initialName)}" required /></label>
+        <label class="field"><span>别名（逗号或换行分隔，可选）</span><textarea name="aliases" placeholder="例如：周董, Jay Chou"></textarea></label>
+        <div class="modal-section">
+          <div class="modal-section-title">待合并成员（${selectedList.length} 位）</div>
+          <div class="merge-chip-list">
+            ${selectedList.map((a) => `
+              <span class="merge-chip">
+                ${esc(a.displayName || a.name)} ${sourceBadgeHtml(a.source)}
+              </span>`).join('')}
+          </div>
         </div>
         <div class="form-actions">
           <button type="button" id="merge-cancel-btn" class="btn">取消</button>
-          <button type="submit" class="btn btn-primary">确认合并</button>
+          <button type="submit" class="btn btn-primary">创建总歌手</button>
         </div>
       </form>
     `);
@@ -316,15 +633,23 @@ export function createEntityCatalogViews(app, renderCatalogTabs) {
     document.getElementById('artist-merge-form')?.addEventListener('submit', async (e) => {
       e.preventDefault();
       const fd = new FormData(e.currentTarget);
-      const canonicalArtistId = String(fd.get('primaryId') || '');
-      const artistIds = selectedList.map((a) => a.id).filter((id) => id !== canonicalArtistId);
-      if (!canonicalArtistId || !artistIds.length) return;
+      const name = String(fd.get('name') || '').trim();
+      const aliases = parseAliases(fd.get('aliases'));
+      const memberIds = selectedList.map((a) => a.id);
+      if (!name || memberIds.length < 2) return;
       try {
-        const res = await api('/api/catalog/artist-links/batch-merge', {
+        const latest = await fetchLatestGroups();
+        const res = await api('/api/catalog/artist-groups', {
           method: 'POST',
-          body: { canonicalArtistId, artistIds },
+          body: {
+            memberIds,
+            name,
+            aliases,
+            expectedRevision: latest.revision ?? state.mergeRevision,
+          },
         });
-        toast(`合并完成：成功 ${res.succeeded}，失败 ${res.failed}`);
+        state.mergeRevision = res.revision ?? state.mergeRevision;
+        toast(`已创建总歌手「${res.group?.name || name}」。`);
         app.closeDialog();
         await loadArtists();
       } catch (err) { toast(err.message, 'error'); }
@@ -332,63 +657,60 @@ export function createEntityCatalogViews(app, renderCatalogTabs) {
   }
 
   function renderMergeCell(a) {
-    if (a.mergeRole === 'child') {
-      return `<span class="source-pill warn" title="已并入 ${esc(a.canonicalArtistName || a.canonicalArtistId)}">已并入 → ${esc(a.canonicalArtistName || a.canonicalArtistId)}</span>`;
-    }
-    if (a.mergeRole === 'primary' && a.mergedChildren?.length) {
-      return `<span class="source-pill ok">主歌手 · 已并入 ${a.mergedChildren.length} 位</span>`;
+    if (a.merged && a.groupId) {
+      return `<span class="source-pill ok" title="${esc(a.groupId)}">总歌手 · ${esc(a.groupName || a.groupId)}</span>`;
     }
     return a.defaultForName ? '<span class="source-pill">同名默认</span>' : '<span class="track-sub">未合并</span>';
   }
 
   function renderMergedGroupsView() {
     if (!state.mergedGroups.length) {
-      return '<div class="empty-state">暂无已合并的歌手分组</div>';
+      return '<div class="empty-state">暂无已合并的总歌手分组</div>';
     }
     return `
       <div class="merge-group-list">
         ${state.mergedGroups.map((g) => {
-          const p = g.primary;
-          const pImg = coverSrc(p.coverUrl);
+          const gImg = coverSrc(g.coverUrl);
+          const members = g.members || [];
           return `
             <div class="merge-group-card">
               <div class="merge-group-head">
                 <div class="track-cell" style="min-width:0;flex:1">
-                  ${pImg ? `<img class="track-thumb round" src="${esc(pImg)}" loading="lazy" referrerpolicy="no-referrer" alt="" />` : '<div class="track-thumb round"></div>'}
+                  ${gImg ? `<img class="track-thumb round" src="${esc(gImg)}" loading="lazy" referrerpolicy="no-referrer" alt="" />` : '<div class="track-thumb round"></div>'}
                   <div style="min-width:0">
                     <div class="merge-group-title-row">
-                      <span class="track-title">${esc(p.displayName || p.name)}</span>
-                      ${sourceBadgeHtml(p.source)}
-                      <span class="source-pill ok">主歌手 · 已并入 ${g.children.length} 个来源</span>
+                      <span class="track-title">${esc(g.name || g.id)}</span>
+                      ${renderSourceBadges(g.sources)}
+                      <span class="source-pill ok">总歌手 · ${members.length} 位成员</span>
                     </div>
-                    <div class="track-sub">
-                      ${p.displayName && p.displayName !== p.originalName ? `原名：${esc(p.originalName)} · ` : ''}${p.aliases?.length ? `别名：${esc(p.aliases.join(' / '))}` : esc(p.id)}
+                    <div class="track-sub" title="${esc(g.id)}">
+                      ${g.aliases?.length ? `别名：${esc(g.aliases.join(' / '))}` : '暂无别名'}
                     </div>
                   </div>
                 </div>
                 <div class="row-actions">
-                  <button type="button" class="btn btn-sm edit-artist-btn" data-id="${esc(p.id)}">编辑 / 合并更多</button>
+                  <button type="button" class="btn btn-sm manage-group-btn" data-gid="${esc(g.id)}">编辑总歌手</button>
+                  <button type="button" class="btn btn-sm btn-danger dissolve-group-btn" data-gid="${esc(g.id)}" data-gname="${esc(g.name || g.id)}">解散分组</button>
                 </div>
               </div>
               <div class="merge-group-children">
-                ${g.children.map((c) => {
-                  const cImg = coverSrc(c.coverUrl);
+                ${members.map((m) => {
+                  const mImg = coverSrc(m.coverUrl);
                   return `
                     <div class="merge-child-row">
                       <div class="track-cell" style="min-width:0;flex:1">
                         <span class="merge-branch-icon" aria-hidden="true">↳</span>
-                        ${cImg ? `<img class="track-thumb round" style="width:28px;height:28px;flex:0 0 28px" src="${esc(cImg)}" loading="lazy" referrerpolicy="no-referrer" alt="" />` : '<div class="track-thumb round" style="width:28px;height:28px;flex:0 0 28px"></div>'}
-                        <div style="min-width:0">
+                        ${mImg ? `<img class="track-thumb round" style="width:28px;height:28px;flex:0 0 28px" src="${esc(mImg)}" loading="lazy" referrerpolicy="no-referrer" alt="" />` : '<div class="track-thumb round" style="width:28px;height:28px;flex:0 0 28px"></div>'}
+                        <div style="min-width:0" title="${esc(m.id)}">
                           <div class="merge-group-title-row">
-                            <span style="font-weight:500">${esc(c.displayName || c.name)}</span>
-                            ${sourceBadgeHtml(c.source)}
+                            <span style="font-weight:500">${esc(m.name || m.id)}</span>
+                            ${sourceBadgeHtml(m.source)}
                           </div>
-                          <div class="track-sub">${c.aliases?.length ? `别名：${esc(c.aliases.join(' / '))}` : esc(c.id)}</div>
                         </div>
                       </div>
                       <div class="row-actions">
-                        <button type="button" class="btn btn-sm edit-artist-btn" data-id="${esc(c.id)}">编辑</button>
-                        <button type="button" class="btn btn-sm unlink-artist-btn" data-cid="${esc(c.id)}" data-cname="${esc(c.displayName || c.name)}">移出合并</button>
+                        <button type="button" class="btn btn-sm edit-member-btn" data-mid="${esc(m.id)}">编辑成员</button>
+                        <button type="button" class="btn btn-sm remove-member-btn" data-gid="${esc(g.id)}" data-mid="${esc(m.id)}" data-mname="${esc(m.name || m.id)}" data-count="${members.length}">移出分组</button>
                       </div>
                     </div>`;
                 }).join('')}
@@ -405,6 +727,7 @@ export function createEntityCatalogViews(app, renderCatalogTabs) {
     return [
       { id: 'local', label: '本地源', enabled: true },
       { id: 'youtube', label: 'YouTube Music', enabled: true },
+      { id: 'kugou', label: '酷狗音乐', enabled: true },
     ];
   }
 
@@ -417,16 +740,16 @@ export function createEntityCatalogViews(app, renderCatalogTabs) {
       `)}
       <div class="toolbar-stack">
         <div class="toolbar-row">
-          <input id="artist-search" class="search-input search-input-full" type="search" placeholder="搜索歌手名、别名或合并主歌手..." value="${esc(state.artistQ)}" />
+          <input id="artist-search" class="search-input search-input-full" type="search" placeholder="搜索歌手名、别名或总歌手名..." value="${esc(state.artistQ)}" />
         </div>
         <div class="toolbar-row">
           <div class="segmented" role="tablist" aria-label="来源筛选">
             <button type="button" class="seg-btn ${state.artistSource === 'all' ? 'active' : ''}" data-asrc="all">全部</button>
-            ${getSources().map((s) => `<button type="button" class="seg-btn ${state.artistSource === s.id ? 'active' : ''}" data-asrc="${esc(s.id)}">${esc(s.label)}${s.enabled === false ? '（已停用）' : ''}</button>`).join('')}
+            ${getSources().map((s) => `<button type="button" class="seg-btn ${state.artistSource === s.id ? 'active' : ''}" data-asrc="${esc(s.id)}">${esc(sourceLabel(s.id))}${s.enabled === false ? '（已停用）' : ''}</button>`).join('')}
           </div>
           <select id="artist-merge-filter" class="btn btn-sm" aria-label="合并状态筛选">
             <option value="all" ${state.artistMerge === 'all' ? 'selected' : ''}>全部合并状态</option>
-            <option value="merged" ${state.artistMerge === 'merged' ? 'selected' : ''}>已合并分组（${state.mergedGroupCount} 组）</option>
+            <option value="merged" ${state.artistMerge === 'merged' ? 'selected' : ''}>已合并总歌手（${state.mergedGroupCount} 组）</option>
             <option value="unmerged" ${state.artistMerge === 'unmerged' ? 'selected' : ''}>未合并</option>
           </select>
         </div>
@@ -460,6 +783,8 @@ export function createEntityCatalogViews(app, renderCatalogTabs) {
     if (!box) return;
     const selectedCount = state.selectedArtistIds.size;
     const isMergedView = state.artistMerge === 'merged';
+    const chosenArtists = state.artists.filter((a) => state.selectedArtistIds.has(a.id));
+    const hasGroupedSelection = chosenArtists.some((a) => a.merged || isGroupArtistId(a.id));
 
     box.innerHTML = `
       ${isMergedView ? renderMergedGroupsView() : `
@@ -486,12 +811,12 @@ export function createEntityCatalogViews(app, renderCatalogTabs) {
                     <div class="track-cell">
                       ${img ? `<img class="track-thumb round" src="${esc(img)}" loading="lazy" referrerpolicy="no-referrer" alt="" />` : '<div class="track-thumb round"></div>'}
                       <div>
-                        <div class="track-title">${esc(a.displayName || a.name)}</div>
-                        <div class="track-sub">${a.displayName && a.displayName !== a.originalName ? `原名：${esc(a.originalName)}` : esc(a.id)}</div>
+                        <div class="track-title" title="${esc(a.id)}">${esc(a.displayName || a.name)}</div>
+                        ${a.displayName && a.displayName !== a.originalName ? `<div class="track-sub">原名：${esc(a.originalName)}</div>` : ''}
                       </div>
                     </div>
                   </td>
-                  <td>${sourceBadgeHtml(a.source)}</td>
+                  <td>${isGroupArtistId(a.id) ? renderSourceBadges(a.sources) : sourceBadgeHtml(a.source)}</td>
                   <td>${esc((a.aliases || []).join(' / ') || '—')}</td>
                   <td>${renderMergeCell(a)}</td>
                   <td><button type="button" class="btn btn-sm edit-artist-btn" data-id="${esc(a.id)}">编辑</button></td>
@@ -501,7 +826,7 @@ export function createEntityCatalogViews(app, renderCatalogTabs) {
         </table>
       </div>`}
       <div class="pagination-bar">
-        <span class="track-sub">${isMergedView ? `共 ${state.mergedGroups.length} 个合并分组` : `本页显示 ${state.artists.length} 位歌手`}</span>
+        <span class="track-sub">${isMergedView ? `共 ${state.mergedGroups.length} 个总歌手分组` : `本页显示 ${state.artists.length} 位歌手`}</span>
         ${isMergedView ? '' : `
         <div class="pagination-controls">
           <select id="artist-page-size" class="btn btn-sm" aria-label="每页数量">
@@ -514,10 +839,10 @@ export function createEntityCatalogViews(app, renderCatalogTabs) {
       </div>
       ${!isMergedView && selectedCount ? `
         <div class="batch-bar">
-          <span>已选择 <strong>${selectedCount}</strong> 位歌手</span>
+          <span>已选择 <strong>${selectedCount}</strong> 位歌手${hasGroupedSelection ? '（含已归组歌手，不可新建分组）' : ''}</span>
           <div style="display:flex;gap:8px">
             <button type="button" id="artist-clear-sel" class="btn btn-sm">取消选择</button>
-            <button type="button" id="artist-merge-btn" class="btn btn-primary btn-sm" ${selectedCount >= 2 ? '' : 'disabled'}>合并为同一歌手</button>
+            <button type="button" id="artist-merge-btn" class="btn btn-primary btn-sm" ${selectedCount >= 2 && !hasGroupedSelection ? '' : 'disabled'}>合并为总歌手</button>
           </div>
         </div>` : ''}
     `;
@@ -543,7 +868,7 @@ export function createEntityCatalogViews(app, renderCatalogTabs) {
     });
     document.getElementById('artist-merge-btn')?.addEventListener('click', () => {
       const chosen = state.artists.filter((a) => state.selectedArtistIds.has(a.id));
-      if (chosen.length >= 2) openMergeDialog(chosen);
+      openCreateGroupDialog(chosen);
     });
     box.querySelectorAll('.artist-check').forEach((cb) => cb.addEventListener('click', (e) => {
       e.stopPropagation();
@@ -551,14 +876,26 @@ export function createEntityCatalogViews(app, renderCatalogTabs) {
       else state.selectedArtistIds.delete(cb.dataset.id);
       renderArtistsBody();
     }));
-    box.querySelectorAll('.unlink-artist-btn').forEach((btn) => btn.addEventListener('click', (e) => {
+    box.querySelectorAll('.manage-group-btn').forEach((btn) => btn.addEventListener('click', (e) => {
       e.stopPropagation();
-      unlinkArtist(btn.dataset.cid, btn.dataset.cname);
+      const target = state.mergedGroups.find((g) => g.id === btn.dataset.gid);
+      if (target) openGroupDialog(target);
+    }));
+    box.querySelectorAll('.dissolve-group-btn').forEach((btn) => btn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      dissolveGroup(btn.dataset.gid, btn.dataset.gname, state.mergeRevision);
+    }));
+    box.querySelectorAll('.edit-member-btn').forEach((btn) => btn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      openArtistEditor(btn.dataset.mid);
+    }));
+    box.querySelectorAll('.remove-member-btn').forEach((btn) => btn.addEventListener('click', async (e) => {
+      e.stopPropagation();
+      await removeMemberFromGroup(btn.dataset.gid, btn.dataset.mid, btn.dataset.mname, Number(btn.dataset.count || 2), state.mergeRevision);
     }));
     box.querySelectorAll('.edit-artist-btn').forEach((btn) => btn.addEventListener('click', (e) => {
       e.stopPropagation();
-      const target = state.artists.find((a) => a.id === btn.dataset.id)
-        || state.mergedGroups.flatMap((g) => [g.primary, ...g.children]).find((a) => a.id === btn.dataset.id);
+      const target = state.artists.find((a) => a.id === btn.dataset.id);
       if (target) openArtistDialog(target);
     }));
     box.querySelectorAll('tr[data-aid]').forEach((tr) => tr.addEventListener('click', () => {
@@ -623,11 +960,11 @@ export function createEntityCatalogViews(app, renderCatalogTabs) {
       <form id="album-edit-form" class="form-stack">
         ${isNew
           ? '<label class="field"><span>原始专辑名</span><input name="title" required /></label>'
-          : `<div class="dialog-entity-head">
+          : `<div class="dialog-entity-head" title="${esc(album.id)}">
               ${coverThumbHtml({ src: coverSrc(album.coverUrl) })}
               <div style="min-width:0;flex:1">
                 <div class="track-title">${esc(album.displayName || album.title)} ${sourceBadgeHtml(album.source)}</div>
-                <div class="track-sub">原名：${esc(album.originalName || album.title)} · <code>${esc(album.id)}</code></div>
+                <div class="track-sub">${album.originalName && album.originalName !== (album.displayName || album.title) ? `原名：${esc(album.originalName)}` : `来自 ${esc(sourceLabel(album.source))}`}</div>
               </div>
             </div>`}
         <label class="field"><span>展示名（留空使用原始名）</span><input name="displayName" value="${esc(album?.displayName || '')}" /></label>
@@ -743,7 +1080,7 @@ export function createEntityCatalogViews(app, renderCatalogTabs) {
         <div class="toolbar-row">
           <div class="segmented" role="tablist" aria-label="来源筛选">
             <button type="button" class="seg-btn ${state.albumSource === 'all' ? 'active' : ''}" data-bsrc="all">全部</button>
-            ${getSources().map((s) => `<button type="button" class="seg-btn ${state.albumSource === s.id ? 'active' : ''}" data-bsrc="${esc(s.id)}">${esc(s.label)}${s.enabled === false ? '（已停用）' : ''}</button>`).join('')}
+            ${getSources().map((s) => `<button type="button" class="seg-btn ${state.albumSource === s.id ? 'active' : ''}" data-bsrc="${esc(s.id)}">${esc(sourceLabel(s.id))}${s.enabled === false ? '（已停用）' : ''}</button>`).join('')}
           </div>
         </div>
       </div>
@@ -783,8 +1120,8 @@ export function createEntityCatalogViews(app, renderCatalogTabs) {
                     <div class="track-cell">
                       ${img ? `<img class="track-thumb" src="${esc(img)}" loading="lazy" referrerpolicy="no-referrer" alt="" />` : '<div class="track-thumb"></div>'}
                       <div>
-                        <div class="track-title">${esc(a.displayName || a.title)}</div>
-                        <div class="track-sub">${a.displayName && a.displayName !== a.originalName ? `原名：${esc(a.originalName)}` : esc(a.id)}</div>
+                        <div class="track-title" title="${esc(a.id)}">${esc(a.displayName || a.title)}</div>
+                        ${a.displayName && a.displayName !== a.originalName ? `<div class="track-sub">原名：${esc(a.originalName)}</div>` : ''}
                       </div>
                     </div>
                   </td>

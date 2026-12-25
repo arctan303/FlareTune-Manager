@@ -119,7 +119,14 @@ const SOURCE_SHORT = Object.freeze({
 let sourceRegistry = [];
 
 export function setSourceRegistry(list) {
-  sourceRegistry = Array.isArray(list) ? list.filter((s) => s && s.id) : [];
+  sourceRegistry = Array.isArray(list)
+    ? list.filter((s) => s && s.id).map((s) => {
+      if (s.id === 'local' && (!s.label || String(s.label).toLowerCase() === 'local')) {
+        return { ...s, label: SOURCE_LABELS.local };
+      }
+      return s;
+    })
+    : [];
 }
 
 export function sourceInfo(source) {
@@ -138,6 +145,7 @@ export function isLocalSource(source) {
 
 export function sourceLabel(source) {
   const id = source || 'local';
+  if (id === 'local') return SOURCE_LABELS.local;
   return sourceInfo(id).label || SOURCE_LABELS[id] || id || '本地源';
 }
 
@@ -184,6 +192,32 @@ export function formatDateTime(value) {
   if (Number.isNaN(d.getTime())) return String(value);
   const pad = (n) => String(n).padStart(2, '0');
   return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
+}
+
+export function instanceStateLabel(state) {
+  const raw = String(state || '').trim().toLowerCase();
+  if (!raw) return '—';
+  if (raw === 'ready') return '运行正常';
+  if (raw === 'needs_setup' || raw === 'uninitialized') return '待初始化';
+  if (raw === 'needs_migration' || raw === 'migration_required') return '需升级数据库';
+  if (raw === 'unreachable') return '无法连接';
+  return String(state);
+}
+
+const LYRIC_SOURCE_LABELS = Object.freeze({
+  lrclib: 'LRCLIB',
+  netease: '网易云音乐',
+  kugou: '酷狗音乐',
+  musixmatch: 'Musixmatch',
+  qq: 'QQ 音乐',
+  embedded: '内嵌歌词',
+  manual: '手动编辑',
+});
+
+export function lyricSourceLabel(source) {
+  const raw = String(source || '').trim();
+  if (!raw || /^lyric_[0-9a-f]{16,}$/iu.test(raw)) return '歌词源';
+  return LYRIC_SOURCE_LABELS[raw.toLowerCase()] || raw;
 }
 
 export function taskStatusMeta(status) {

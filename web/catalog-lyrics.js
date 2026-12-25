@@ -1,6 +1,6 @@
 import {
   api, coverSrc, coverThumbHtml, esc, formatDateTime,
-  formatDuration, langLabel, sourceBadgeHtml, toast,
+  formatDuration, langLabel, lyricSourceLabel, sourceBadgeHtml, sourceLabel, toast,
 } from './api.js';
 
 function formatLrcTime(sec) {
@@ -85,17 +85,22 @@ export function createLyricsCatalogView(app, renderCatalogTabs) {
     try {
       ws = await api(`/api/lyrics/track/${encodeURIComponent(track.id)}`);
     } catch (err) {
-      ws = { lines: [], etag: '', error: err.message };
+      ws = { lyrics: { lines: [] }, revision: 0, recordingVersion: '', etag: null, error: err.message };
     }
 
     const renderModal = (data) => {
-      const lines = data?.lines || [];
-      const etag = data?.etag || '';
+      const lines = data?.lyrics?.lines || [];
+      const expectedRevision = Number.isSafeInteger(data?.revision) ? data.revision : 0;
+      const recordingVersion = typeof data?.recordingVersion === 'string' ? data.recordingVersion : '';
+      const etag = data?.etag ? String(data.etag) : null;
+      const version = { expectedRevision, recordingVersion, etag };
       const lrcText = linesToLrcText(lines);
       const hasLines = lines.length > 0;
-      const hasTrans = lines.some((l) => l.tlyric);
+      const hasTrans = lines.some((l) => Boolean(l.tlyric));
+      const canShift = hasLines && Boolean(etag) && data?.lyrics?.syncMode !== 'none';
 
       app.openDialog(`歌词工作台 · ${track.title}`, `
+        ${data?.error ? `<div class="form-error">读取歌词工作台失败：${esc(data.error)}</div>` : ''}
         <div class="dialog-entity-head">
           ${coverThumbHtml({ src: coverSrc(track.coverUrl), id: track.id, attr: 'data-lwb-play', title: '点击试听' })}
           <div style="min-width:0;flex:1">
@@ -107,8 +112,8 @@ export function createLyricsCatalogView(app, renderCatalogTabs) {
         <div class="row-actions" style="flex-wrap:wrap">
           <button type="button" id="lwb-rescrape" class="btn btn-primary btn-sm">自动重新刮削</button>
           <button type="button" id="lwb-translate" class="btn btn-sm" ${hasLines ? '' : 'disabled'}>AI 翻译歌词</button>
-          <button type="button" id="lwb-shift-minus" class="btn btn-sm" ${hasLines ? '' : 'disabled'}>提前 0.5s</button>
-          <button type="button" id="lwb-shift-plus" class="btn btn-sm" ${hasLines ? '' : 'disabled'}>延后 0.5s</button>
+          <button type="button" id="lwb-shift-minus" class="btn btn-sm" ${canShift ? '' : 'disabled'}>提前 0.5s</button>
+          <button type="button" id="lwb-shift-plus" class="btn btn-sm" ${canShift ? '' : 'disabled'}>延后 0.5s</button>
           ${hasLines ? '<button type="button" id="lwb-clear" class="btn btn-danger btn-sm" style="margin-left:auto">清空歌词</button>' : ''}
         </div>
 
@@ -148,7 +153,7 @@ export function createLyricsCatalogView(app, renderCatalogTabs) {
         btn.disabled = true;
         btn.textContent = '刮削中…';
         try {
-          await api(`/api/lyrics/track/${encodeURIComponent(track.id)}/rescrape`, { method: 'POST', body: { etag } });
+          await api(`/api/lyrics/track/${encodeURIComponent(track.id)}/rescrape`, { method: 'POST', body: version });
           toast('重新刮削成功！');
           await refreshModal();
         } catch (err) {
@@ -165,7 +170,7 @@ export function createLyricsCatalogView(app, renderCatalogTabs) {
         try {
           const res = await api(`/api/lyrics/track/${encodeURIComponent(track.id)}/translate`, {
             method: 'POST',
-            body: { etag, lines },
+            body: { ...version, lines },
           });
           toast(res.mode === 'local-ai' ? '已通过本机 AI 完成歌词翻译并保存。' : '已通过实例 AI 完成翻译。');
           await refreshModal();
@@ -178,7 +183,10 @@ export function createLyricsCatalogView(app, renderCatalogTabs) {
 
       const shiftTimeline = async (deltaMs) => {
         try {
-          await api(`/api/lyrics/track/${encodeURIComponent(track.id)}`, { method: 'PUT', body: { deltaMs, etag } });
+          await api(`/api/lyrics/track/${encodeURIComponent(track.id)}`, {
+            method: 'PUT',
+            body: { deltaMs, etag },
+          });
           toast(`时间轴已调整 ${deltaMs > 0 ? `+${deltaMs}` : deltaMs}ms。`);
           await refreshModal();
         } catch (err) { toast(err.message, 'error'); }
@@ -189,7 +197,10 @@ export function createLyricsCatalogView(app, renderCatalogTabs) {
       document.getElementById('lwb-clear')?.addEventListener('click', async () => {
         if (!confirm('确定清空该曲目的已发布歌词？')) return;
         try {
-          await api(`/api/lyrics/track/${encodeURIComponent(track.id)}`, { method: 'PUT', body: { reset: true, etag } });
+          await api(`/api/lyrics/track/${encodeURIComponent(track.id)}`, {
+            method: 'PUT',
+            body: { reset: true, ...version },
+          });
           toast('已清空歌词。');
           await refreshModal();
         } catch (err) { toast(err.message, 'error'); }
@@ -211,15 +222,25 @@ export function createLyricsCatalogView(app, renderCatalogTabs) {
           if (!list.length) {
             candBox.innerHTML = '<div class="track-sub">未找到匹配候选，可尝试精简歌名或歌手后重试。</div>';
           } else {
-            candBox.innerHTML = list.slice(0, 6).map((c, idx) => `
+            candBox.innerHTML = list.slice(0, 6).map((c, idx) => {
+              const matchedTitle = c.matchedTitle || searchTitle;
+              const matchedDuration = Number(c.matchedDuration);
+              const meta = [
+                c.matchedArtist || '',
+                c.matchedAlbum || '',
+                Number.isFinite(matchedDuration) && matchedDuration > 0 ? formatDuration(matchedDuration) : '',
+                c.versionMismatch ? '版本差异' : '',
+              ].filter(Boolean).join(' · ');
+              return `
               <div class="candidate-card" style="cursor:default">
                 <div style="flex:1;min-width:0">
-                  <div><strong>${esc(c.title || searchTitle)}</strong> <span class="source-pill">${esc(c.source || 'source')}</span></div>
-                  <div class="track-sub">${esc(c.artist || '')}${c.duration ? ` · ${formatDuration(c.duration)}` : ''}${c.synced ? ' · 含时间轴' : ' · 纯文本'}</div>
+                  <div><strong>${esc(matchedTitle)}</strong> <span class="source-pill">${esc(lyricSourceLabel(c.source))}</span></div>
+                  <div class="track-sub">${esc(meta || '点击应用拉取完整歌词')}</div>
                 </div>
                 <button type="button" class="btn btn-sm lwb-apply-cand" data-cidx="${idx}">应用</button>
               </div>
-            `).join('');
+            `;
+            }).join('');
             candBox.querySelectorAll('.lwb-apply-cand').forEach((abtn) => abtn.addEventListener('click', async () => {
               const cand = list[Number(abtn.dataset.cidx)];
               abtn.disabled = true;
@@ -228,7 +249,7 @@ export function createLyricsCatalogView(app, renderCatalogTabs) {
                 await api(`/api/lyrics/track/${encodeURIComponent(track.id)}/apply`, {
                   method: 'POST',
                   body: {
-                    etag,
+                    ...version,
                     source: cand.source,
                     providerLyricId: cand.providerLyricId || cand.id,
                     searchTitle,
@@ -256,7 +277,10 @@ export function createLyricsCatalogView(app, renderCatalogTabs) {
         const lrc = String(document.getElementById('lwb-lrc-text')?.value || '').trim();
         if (!lrc) return toast('歌词内容不能为空。', 'error');
         try {
-          await api(`/api/lyrics/track/${encodeURIComponent(track.id)}`, { method: 'PUT', body: { lrc, etag } });
+          await api(`/api/lyrics/track/${encodeURIComponent(track.id)}`, {
+            method: 'PUT',
+            body: { lrc, ...version },
+          });
           toast('歌词已保存发布。');
           await refreshModal();
         } catch (err) { toast(err.message, 'error'); }
@@ -281,6 +305,7 @@ export function createLyricsCatalogView(app, renderCatalogTabs) {
     return [
       { id: 'local', label: '本地源', enabled: true },
       { id: 'youtube', label: 'YouTube Music', enabled: true },
+      { id: 'kugou', label: '酷狗音乐', enabled: true },
     ];
   }
 
@@ -303,7 +328,7 @@ export function createLyricsCatalogView(app, renderCatalogTabs) {
           </div>
           <div class="segmented" role="tablist" aria-label="来源筛选">
             <button type="button" class="seg-btn ${state.source === 'all' ? 'active' : ''}" data-lsrc="all">全部来源</button>
-            ${getSources().map((s) => `<button type="button" class="seg-btn ${state.source === s.id ? 'active' : ''}" data-lsrc="${esc(s.id)}">${esc(s.label)}${s.enabled === false ? '（已停用）' : ''}</button>`).join('')}
+            ${getSources().map((s) => `<button type="button" class="seg-btn ${state.source === s.id ? 'active' : ''}" data-lsrc="${esc(s.id)}">${esc(sourceLabel(s.id))}${s.enabled === false ? '（已停用）' : ''}</button>`).join('')}
           </div>
         </div>
       </div>

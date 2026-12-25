@@ -27,7 +27,7 @@ function createMockFetch() {
     if (url.pathname === '/api/auth/login' && method === 'POST') {
       return new Response(JSON.stringify({
         ok: true,
-        data: { authenticated: true, csrfToken: 'remote-csrf', user: { accountId: 'acc_admin', username: 'admin', role: 'admin' } },
+        data: { authenticated: true, user: { accountId: 'acc_admin', username: 'admin', role: 'admin' } },
       }), { status: 200, headers: { 'Content-Type': 'application/json', 'Set-Cookie': 'ft_session=tok; HttpOnly; Path=/' } });
     }
     if (url.pathname === '/api/auth/logout' && method === 'POST') return Response.json({ ok: true, data: {} });

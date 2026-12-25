@@ -1,6 +1,6 @@
 import {
   LANG_OPTIONS, api, apiUpload, availabilityLabel, coverSrc, coverThumbHtml, esc,
-  formatDuration, langLabel, sourceBadgeHtml, toast,
+  formatDuration, langLabel, sourceBadgeHtml, sourceLabel, toast,
 } from './api.js';
 import { openAiLanguageTaggerDialog } from './ai-tagger.js';
 import { createEntityCatalogViews } from './catalog-entities.js';
@@ -299,11 +299,11 @@ export function createCatalogController(app) {
     const gain = track.trackGainDb ?? track.loudness?.trackGainDb;
 
     app.openDialog(isExternal ? '编辑三方已入库曲目' : '编辑本地曲目', `
-      <div class="dialog-entity-head">
+      <div class="dialog-entity-head" title="${esc(track.id)}">
         ${coverThumbHtml({ src: coverSrc(track.coverUrl), id: track.id, attr: 'data-dlg-play', title: '点击试听' })}
         <div style="min-width:0;flex:1">
           <div class="track-title">${esc(track.title)} ${sourceBadgeHtml(track.source)}</div>
-          <div class="track-sub">${esc(track.artist || '未知歌手')} · <code>${esc(track.id)}</code></div>
+          <div class="track-sub">${esc(track.artist || '未知歌手')}</div>
         </div>
       </div>
       <form id="single-edit-form" class="form-stack">
@@ -488,7 +488,7 @@ export function createCatalogController(app) {
         <div class="toolbar-row">
           <div class="segmented" role="tablist" aria-label="来源筛选">
             <button type="button" class="seg-btn ${state.source === 'all' && !state.missingLoudnessOnly ? 'active' : ''}" data-source="all">全部${state.allTotal != null ? ` (${state.allTotal})` : ''}</button>
-            ${getSources().map((s) => `<button type="button" class="seg-btn ${state.source === s.id && !state.missingLoudnessOnly ? 'active' : ''}" data-source="${esc(s.id)}">${esc(s.label)}${s.enabled === false ? '（已停用）' : ''}</button>`).join('')}
+            ${getSources().map((s) => `<button type="button" class="seg-btn ${state.source === s.id && !state.missingLoudnessOnly ? 'active' : ''}" data-source="${esc(s.id)}">${esc(sourceLabel(s.id))}${s.enabled === false ? '（已停用）' : ''}</button>`).join('')}
           </div>
           <select id="cat-lang-filter" class="btn btn-sm" aria-label="语种筛选">
             <option value="" ${state.language === '' ? 'selected' : ''}>全部语种</option>
@@ -594,12 +594,12 @@ export function createCatalogController(app) {
                       </div>
                     </div>
                   </td>
-                  <td>${sourceBadgeHtml(t.source)}</td>
-                  <td>${esc(t.album || '—')}</td>
-                  <td>${esc(langLabel(t.language))}</td>
+                  <td class="nowrap-cell">${sourceBadgeHtml(t.source)}</td>
+                  <td class="album-cell" title="${esc(t.album || '')}">${esc(t.album || '—')}</td>
+                  <td class="nowrap-cell">${esc(langLabel(t.language))}</td>
                   <td class="num-cell">${formatDuration(t.duration)}</td>
                   <td class="num-cell">${gain != null ? `${Number(gain).toFixed(1)} dB` : '—'}</td>
-                  <td><button type="button" class="btn btn-sm edit-track-btn" data-id="${esc(t.id)}">编辑</button></td>
+                  <td class="nowrap-cell"><button type="button" class="btn btn-sm edit-track-btn" data-id="${esc(t.id)}">编辑</button></td>
                 </tr>`;
             }).join('') : '<tr><td colspan="8" class="empty-state">暂无匹配曲目</td></tr>'}
           </tbody>

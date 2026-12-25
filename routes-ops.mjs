@@ -249,15 +249,28 @@ export async function handleOpsRoutes({
   if (path === '/api/ops/worker/versions' && method === 'GET') {
     const { instance, client } = await resolveCloudflare(session, store, fetchImpl);
     if (!instance.workerName) throw new Error('请先填写或自动发现 Worker 名称。');
-    const versions = await client.listWorkerVersions(instance.workerName);
+    const [versions, deployments] = await Promise.all([
+      client.listWorkerVersions(instance.workerName),
+      client.listWorkerDeployments(instance.workerName).catch(() => []),
+    ]);
+    let activeVersionId = null;
+    const latestVersions = Array.isArray(deployments?.[0]?.versions) ? deployments[0].versions : [];
+    const activeCandidates = latestVersions
+      .filter((entry) => entry?.version_id && Number(entry?.percentage ?? 0) > 0)
+      .sort((a, b) => Number(b.percentage || 0) - Number(a.percentage || 0));
+    if (activeCandidates.length) {
+      activeVersionId = activeCandidates[0].version_id;
+    }
     return json(response, 200, {
       workerName: instance.workerName,
+      activeVersionId,
       versions: versions.map((v) => ({
         id: v.id,
         number: v.number,
         createdOn: v.metadata?.created_on || v.created_on || '',
         source: v.metadata?.source || '',
         message: v.annotations?.['workers/message'] || '',
+        active: Boolean(activeVersionId && v.id === activeVersionId),
       })),
     });
   }
@@ -298,10 +311,29 @@ async function collectReferencedMediaKeys(client, databaseId, prefix) {
     }
   };
 
+  const addArtistPhotoRef = (row, entityType) => {
+    const rawJson = String(row?.metadata_json || '');
+    if (!rawJson.includes('artistPhotos')) return;
+    let parsed = null;
+    try { parsed = JSON.parse(rawJson); } catch { return; }
+    if (parsed?.artistPhotos?.photo?.ref === 'current' && row.id) {
+      const key = `${prefix}/artist-photos/${row.id}`;
+      referenced.add(key);
+      expectedCovers.push({
+        entityType,
+        id: row.id,
+        source: entityType === 'artist_group' ? 'group' : (row.source || 'local'),
+        sourceId: entityType === 'artist_group' ? '' : (row.source_id || ''),
+        title: row.name || row.id,
+        key,
+      });
+    }
+  };
+
   const [tracksRes, albumsRes, artistsRes] = await Promise.all([
     client.queryD1(databaseId, 'SELECT id, source, source_id, title, media_ref, cover_ref, metadata_json FROM tracks'),
     client.queryD1(databaseId, "SELECT id, source, source_id, title, cover_ref, metadata_json FROM albums WHERE cover_ref IS NOT NULL OR metadata_json LIKE '%cover/%'"),
-    client.queryD1(databaseId, "SELECT id, source, source_id, name, cover_ref, metadata_json FROM artists WHERE cover_ref IS NOT NULL OR metadata_json LIKE '%cover/%'"),
+    client.queryD1(databaseId, "SELECT id, source, source_id, name, cover_ref, metadata_json FROM artists WHERE cover_ref IS NOT NULL OR metadata_json LIKE '%cover/%' OR metadata_json LIKE '%artistPhotos%'"),
   ]);
 
   for (const row of tracksRes?.[0]?.results || []) {
@@ -356,28 +388,19 @@ async function collectReferencedMediaKeys(client, databaseId, prefix) {
         });
       }
     }
+    addArtistPhotoRef(row, 'artist');
     scanJsonRefs(row.metadata_json);
   }
 
   try {
-    const groupsRes = await client.queryD1(databaseId, "SELECT id, name, cover_ref, metadata_json FROM artist_groups WHERE cover_ref IS NOT NULL OR metadata_json LIKE '%cover/%'");
+    const groupsRes = await client.queryD1(databaseId, "SELECT id, name, metadata_json FROM artist_groups WHERE metadata_json LIKE '%cover/%' OR metadata_json LIKE '%artistPhotos%'");
     for (const row of groupsRes?.[0]?.results || []) {
-      if (row.cover_ref) {
-        const key = addRef(row.cover_ref);
-        if (key) {
-          expectedCovers.push({
-            entityType: 'artist_group',
-            id: row.id,
-            source: 'local',
-            sourceId: '',
-            title: row.name || row.id,
-            key,
-          });
-        }
-      }
+      addArtistPhotoRef(row, 'artist_group');
       scanJsonRefs(row.metadata_json);
     }
-  } catch { /* table may not exist on older schema */ }
+  } catch (err) {
+    if (!/no such table/iu.test(String(err?.message || ''))) throw err;
+  }
 
   try {
     const receipts = await client.queryD1(databaseId, 'SELECT media_ref, cover_ref FROM catalog_upload_receipts');
@@ -409,10 +432,12 @@ async function collectReferencedMediaKeys(client, databaseId, prefix) {
       cursor = listed.cursor;
     }
 
-    const orphans = [...r2Keys.values()].filter((obj) => (
-      (obj.key.startsWith(`${prefix}/audio/`) || obj.key.startsWith(`${prefix}/cover/`))
-      && !referenced.has(obj.key)
-    ));
+    const isAuditableKey = (key) => (
+      key.startsWith(`${prefix}/audio/`)
+      || key.startsWith(`${prefix}/cover/`)
+      || key.startsWith(`${prefix}/artist-photos/`)
+    );
+    const orphans = [...r2Keys.values()].filter((obj) => isAuditableKey(obj.key) && !referenced.has(obj.key));
     const missing = expectedTracks.filter((item) => !r2Keys.has(item.key));
     const missingCovers = expectedCovers.filter((item) => !r2Keys.has(item.key));
     const missingLocalCovers = missingCovers.filter((item) => item.source === 'local');
@@ -616,7 +641,7 @@ async function fetchAndUploadCleanYouTubeCover({ session, fetchImpl, signal, alb
     const errors = [];
     for (const key of keys) {
       const k = String(key);
-      if (!k.startsWith(`${prefix}/audio/`) && !k.startsWith(`${prefix}/cover/`)) {
+      if (!k.startsWith(`${prefix}/audio/`) && !k.startsWith(`${prefix}/cover/`) && !k.startsWith(`${prefix}/artist-photos/`)) {
         errors.push({ key: k, error: '路径不在允许清理的媒体前缀内。' });
         continue;
       }

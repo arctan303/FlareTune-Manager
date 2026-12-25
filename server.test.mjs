@@ -35,7 +35,8 @@ function createMockFetch() {
   const albums = new Map([
     ['alb_loc_1', { id: 'alb_loc_1', source: 'local', title: 'First', originalName: 'First', displayName: '', aliases: [], artistId: 'art_loc_1', artist: 'Alice', year: 2025, updatedAt: '2026-12-20T00:00:00.000Z' }],
   ]);
-  let artistLinks = { revision: 1, links: {} };
+  let groupRevision = 1;
+  const artistGroups = new Map();
 
   const mockFetch = async (inputUrl, init = {}) => {
     const url = new URL(String(inputUrl));
@@ -122,7 +123,6 @@ function createMockFetch() {
         ok: true,
         data: {
           authenticated: true,
-          csrfToken: 'remote-csrf-1',
           user: { accountId: 'acc_admin', username: 'admin', role: 'admin' },
         },
       }), {
@@ -183,17 +183,33 @@ function createMockFetch() {
     if (url.pathname === '/api/admin/catalog/albums' && method === 'GET') {
       return Response.json({ ok: true, data: { albums: [...albums.values()], nextOffset: null } });
     }
-    if (url.pathname === '/api/artists/links' && method === 'GET') {
-      return Response.json({ ok: true, data: { ...artistLinks, artists: [...artists.values()] } });
+    if (url.pathname === '/api/artist-groups' && method === 'GET') {
+      return Response.json({ ok: true, data: { revision: groupRevision, groups: [...artistGroups.values()] } });
     }
-    if (url.pathname === '/api/artists/links' && method === 'PUT') {
+    if (url.pathname === '/api/artist-groups' && method === 'POST') {
       const body = JSON.parse(init.body || '{}');
-      if (body.expectedRevision !== artistLinks.revision) return Response.json({ ok: false, error: 'REVISION_CONFLICT' }, { status: 409 });
-      const nextLinks = { ...artistLinks.links };
-      if (body.canonicalArtistId === null) delete nextLinks[body.artistId];
-      else nextLinks[body.artistId] = body.canonicalArtistId;
-      artistLinks = { revision: artistLinks.revision + 1, links: nextLinks };
-      return Response.json({ ok: true, data: artistLinks });
+      if (body.expectedRevision !== groupRevision) return Response.json({ ok: false, error: 'REVISION_CONFLICT' }, { status: 409 });
+      if (!Array.isArray(body.memberIds) || body.memberIds.length < 2) {
+        return Response.json({ ok: false, error: 'INVALID_REQUEST' }, { status: 400 });
+      }
+      const id = 'art_grp_11111111-1111-4111-8111-111111111111';
+      const members = body.memberIds.map((mid, i) => {
+        const a = artists.get(mid);
+        return { id: mid, source: a.source, sourceId: mid, name: a.name, coverUrl: null, position: i };
+      });
+      const group = {
+        id,
+        name: body.name || members[0].name,
+        aliases: body.aliases || [],
+        coverUrl: null,
+        sources: [...new Set(members.map((m) => m.source))],
+        members,
+        createdAt: '2026-12-21T00:00:00.000Z',
+        updatedAt: '2026-12-21T00:00:00.000Z',
+      };
+      groupRevision += 1;
+      artistGroups.set(id, group);
+      return Response.json({ ok: true, data: { revision: groupRevision, group } }, { status: 201 });
     }
     if (url.pathname === '/media/tracks/trk_youtube_abcdefghijk') {
       const payload = Buffer.from('ID3\x04\x00\x00\x00\x00\x00\x00mock-audio-stream');
@@ -342,25 +358,24 @@ test('Manager server supports multi-source catalog, audio preview, local scan, D
     assert.equal(rb.status, 200);
     assert.equal(getRolledBackTo(), 'ver-prev-001');
 
-    // 9. Artists, Albums, and Artist Merge (batch-merge) + static UI modules
+    // 9. Artists, Albums, and Artist Groups (1.1.0 /api/artist-groups) + static UI modules
     const artList = await (await get('/api/catalog/artists')).json();
     assert.equal(artList.artists.length, 2);
     const albList = await (await get('/api/catalog/albums')).json();
     assert.equal(albList.albums.length, 1);
-    const merged = await post('/api/catalog/artist-links/batch-merge', {
-      canonicalArtistId: 'art_loc_1',
-      artistIds: ['art_youtube_1'],
+    const createdGroup = await post('/api/catalog/artist-groups', {
+      memberIds: ['art_loc_1', 'art_youtube_1'],
+      name: 'Alice',
     });
-    assert.equal(merged.status, 200);
-    assert.equal(merged.data.succeeded, 1);
-    const linksAfter = await (await get('/api/catalog/artist-links')).json();
-    assert.equal(linksAfter.links.art_youtube_1, 'art_loc_1');
+    assert.equal(createdGroup.status, 201);
+    assert.equal(createdGroup.data.group.id, 'art_grp_11111111-1111-4111-8111-111111111111');
+    const groupsAfter = await (await get('/api/catalog/artist-groups')).json();
+    assert.equal(groupsAfter.groups.length, 1);
+    assert.equal(groupsAfter.groups[0].members.length, 2);
     const mergedOnly = await (await get('/api/catalog/artists?merge=merged')).json();
-    assert.equal(mergedOnly.artists.length, 2);
-    const primary = mergedOnly.artists.find((a) => a.id === 'art_loc_1');
-    const child = mergedOnly.artists.find((a) => a.id === 'art_youtube_1');
-    assert.equal(primary.mergedChildren[0].name, 'Alice YT');
-    assert.equal(child.canonicalArtistName, 'Alice');
+    assert.equal(mergedOnly.mergedGroups.length, 1);
+    assert.equal(mergedOnly.mergedGroups[0].id, 'art_grp_11111111-1111-4111-8111-111111111111');
+    assert.deepEqual(mergedOnly.mergedGroups[0].members.map((m) => m.id), ['art_loc_1', 'art_youtube_1']);
     assert.equal((await fetch(`${url}/settings.js`)).status, 200);
     assert.equal((await fetch(`${url}/catalog-entities.js`)).status, 200);
   } finally {

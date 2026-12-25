@@ -1,4 +1,4 @@
-import { api, esc, formatBytes, formatDateTime, sourceBadgeHtml, toast } from './api.js';
+import { api, esc, formatBytes, formatDateTime, instanceStateLabel, sourceBadgeHtml, toast } from './api.js';
 
 export function createOpsController(app) {
   const cache = {
@@ -53,10 +53,10 @@ export function createOpsController(app) {
       </div>
 
       <div class="stat-grid">
-        <div class="stat-card"><div class="stat-label">实例状态</div><div class="stat-value">${esc(dbInfo.status?.state || '—')}</div></div>
-        <div class="stat-card"><div class="stat-label">当前 Schema</div><div class="stat-value">${esc(dbInfo.status?.schemaVersion ?? '—')}</div></div>
-        <div class="stat-card"><div class="stat-label">目标 Schema</div><div class="stat-value">${esc(dbInfo.status?.targetVersion ?? '—')}</div></div>
-        <div class="stat-card"><div class="stat-label">D1 直连通道</div><div class="stat-value">${dbInfo.d1DirectAvailable ? '已就绪' : '未配置'}</div></div>
+        <div class="stat-card"><div class="stat-label">站点状态</div><div class="stat-value">${esc(instanceStateLabel(dbInfo.status?.state))}</div></div>
+        <div class="stat-card"><div class="stat-label">当前数据库</div><div class="stat-value">${dbInfo.status?.schemaVersion != null ? `v${esc(dbInfo.status.schemaVersion)}` : '—'}</div></div>
+        <div class="stat-card"><div class="stat-label">应用要求</div><div class="stat-value">${dbInfo.status?.targetVersion != null ? `v${esc(dbInfo.status.targetVersion)}` : '—'}</div></div>
+        <div class="stat-card"><div class="stat-label">D1 备份通道</div><div class="stat-value">${dbInfo.d1DirectAvailable ? '已就绪' : '未配置'}</div></div>
       </div>
 
       ${!ready ? cfRequiredBanner('D1 备份与迁移需要先在设置中关联 Cloudflare API Token 并绑定 D1 数据库。') : ''}
@@ -82,8 +82,9 @@ export function createOpsController(app) {
           </div>` : '<div class="empty-state" style="padding:24px">尚无本机 D1 备份文件，点击右上角即可导出兼容 FTS5 的完整 SQL。</div>'}
       </div>
 
-      <div class="section-card">
-        <div class="section-card-head"><h2>执行迁移 SQL（升级前自动备份）</h2></div>
+      <details class="advanced-panel section-card">
+        <summary class="advanced-summary">高级操作：手动执行迁移 SQL（日常无需使用）</summary>
+        <div class="track-sub" style="margin:8px 0 12px">仅在按官方文档跨版本升级或急救时使用，执行前会自动导出本地备份。</div>
         <form id="db-sql-form" class="form-stack">
           <label class="field">
             <span>迁移 SQL 脚本</span>
@@ -97,7 +98,7 @@ export function createOpsController(app) {
             <button type="submit" class="btn btn-primary" ${dbInfo.d1DirectAvailable ? '' : 'disabled'}>备份并执行迁移</button>
           </div>
         </form>
-      </div>
+      </details>
     `;
     bindSettingsLinks(main);
 
@@ -147,13 +148,15 @@ export function createOpsController(app) {
     const releasesRes = cache.workerReleases;
     const versionsRes = cache.workerVersions;
 
+    const hasPrebuilt = Boolean(releasesRes.releases?.some((r) => r.assets?.some((a) => /worker|bundle/iu.test(a.name))));
     main.innerHTML = `
       <div class="page-header">
-        <h1>Worker 升级与回滚</h1>
+        <h1>Worker 版本与回滚</h1>
         <button type="button" id="worker-refresh-btn" class="btn btn-sm">刷新</button>
       </div>
       <div class="section-card">
         <div class="section-card-head"><h2>官方 GitHub Releases</h2></div>
+        ${!hasPrebuilt && releasesRes.releases?.length ? '<div class="track-sub" style="margin:-4px 0 12px">当前版本以源码发布为主，暂需手动部署；后续含预构建包的发行版将支持在此一键升级。</div>' : ''}
         ${releasesRes.releases?.length ? `
           <div class="table-wrap">
             <table class="data-table">
@@ -175,15 +178,18 @@ export function createOpsController(app) {
         ${versionsRes.versions?.length ? `
           <div class="table-wrap">
             <table class="data-table">
-              <thead><tr><th>版本 ID</th><th class="num-cell">部署时间</th><th>说明</th><th style="width:104px"></th></tr></thead>
+              <thead><tr><th>版本 ID</th><th class="num-cell">部署时间</th><th>说明</th><th style="width:112px"></th></tr></thead>
               <tbody>
-                ${versionsRes.versions.map((v) => `
+                ${versionsRes.versions.map((v) => {
+                  const isActive = Boolean(v.active || (versionsRes.activeVersionId && v.id === versionsRes.activeVersionId));
+                  return `
                   <tr class="no-row-click">
-                    <td><code>${esc(v.id.slice(0, 12))}</code></td>
+                    <td class="mono-nowrap"><code>${esc(v.id.slice(0, 12))}</code></td>
                     <td class="num-cell">${esc(formatDateTime(v.createdOn))}</td>
                     <td>${esc(v.message || v.source || '—')}</td>
-                    <td><button type="button" class="btn btn-sm rollback-btn" data-ver="${esc(v.id)}">切回此版本</button></td>
-                  </tr>`).join('')}
+                    <td class="nowrap-cell">${isActive ? '<span class="source-pill ok">当前运行</span>' : `<button type="button" class="btn btn-sm rollback-btn" data-ver="${esc(v.id)}">切回此版本</button>`}</td>
+                  </tr>`;
+                }).join('')}
               </tbody>
             </table>
           </div>` : cfRequiredBanner(versionsRes.error || '请先在设置中配置 Cloudflare API Token 与 Worker 名称。')}
@@ -208,7 +214,7 @@ export function createOpsController(app) {
     if (!box) return;
     const res = cache.auditResult;
     if (!res) {
-      box.innerHTML = '<div class="empty-state">点击右上角「开始巡检」，比对 D1 数据库引用与 R2 对象，排查缺失媒体与孤儿文件（结果切页保留）。</div>';
+      box.innerHTML = '<div class="empty-state">点击右上角「开始存储巡检」，比对 D1 数据库引用与 R2 对象，排查缺失媒体与孤儿文件（结果切页保留）。</div>';
       return;
     }
 
@@ -383,8 +389,8 @@ export function createOpsController(app) {
 
       <div class="section-card compact-meta-card">
         <div class="meta-strip">
-          <div class="meta-pill-item"><span class="meta-k">实例状态</span><strong>${esc(data.status?.state || '—')}</strong></div>
-          <div class="meta-pill-item"><span class="meta-k">Schema</span><strong>v${esc(data.status?.schemaVersion ?? '—')}</strong></div>
+          <div class="meta-pill-item"><span class="meta-k">站点状态</span><strong>${esc(instanceStateLabel(data.status?.state))}</strong></div>
+          <div class="meta-pill-item"><span class="meta-k">数据库</span><strong>${data.status?.schemaVersion != null ? `v${esc(data.status.schemaVersion)}` : '—'}</strong></div>
           <div class="meta-pill-item" title="${esc(sourceList.map((s) => s.displayName || s.label || s.id).join('、'))}"><span class="meta-k">已接音源</span><strong>${sourceList.length}</strong></div>
           <div class="meta-pill-item"><span class="meta-k">Worker</span><code>${esc(data.cf?.workerName || '未配置')}</code></div>
           <div class="meta-pill-item"><span class="meta-k">R2 桶</span><code>${esc(data.cf?.r2Bucket || '未配置')}</code></div>

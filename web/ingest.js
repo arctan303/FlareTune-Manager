@@ -112,17 +112,35 @@ export function createIngestView(app, state, ensureFfmpeg) {
 
   function openFolderMappingDialog() {
     const prefs = app.getState().ingestPrefs || { folderLangEnabled: false, folderLangMap: {} };
-    const mapLines = Object.entries(prefs.folderLangMap || {}).map(([k, v]) => `${k}=${v}`).join('\n');
+    const langChoices = LANG_OPTIONS.filter(([v]) => Boolean(v));
+    const rows = Object.entries(prefs.folderLangMap || {}).map(([folder, lang]) => ({
+      folder,
+      lang: langChoices.some(([v]) => v === lang) ? lang : 'zh',
+    }));
+    const rowHtml = (entry = { folder: '', lang: 'zh' }) => `
+      <div class="mapping-row">
+        <input type="text" class="fmap-folder" value="${esc(entry.folder)}" placeholder="子目录名（如：华语、欧美）" />
+        <select class="fmap-lang">
+          ${langChoices.map(([v, l]) => `<option value="${esc(v)}"${v === entry.lang ? ' selected' : ''}>${esc(l)}</option>`).join('')}
+        </select>
+        <button type="button" class="icon-btn fmap-remove" title="删除此规则" aria-label="删除此规则">✕</button>
+      </div>
+    `;
     app.openDialog('目录语种映射设置', `
       <form id="folder-map-form" class="form-stack">
         <label class="check-row">
           <input type="checkbox" name="enabled" ${prefs.folderLangEnabled ? 'checked' : ''} />
-          <span>启用按二级子目录名自动推断语种（关闭则不自动猜测）</span>
+          <span>启用按子目录名自动推断语种（关闭则不自动猜测）</span>
         </label>
-        <label class="field">
-          <span>自定义映射规则（每行一条：<code>目录名=语种码</code>，可用语种码：<code>zh / en / ja / ko / instrumental / other</code>）</span>
-          <textarea name="rules" style="min-height:150px" placeholder="华语=zh&#10;欧美=en&#10;日语=ja&#10;韩语=ko&#10;纯音乐=instrumental">${esc(mapLines)}</textarea>
-        </label>
+        <div class="field">
+          <span>映射规则（目录名 → 语种）</span>
+          <div id="fmap-rows" class="mapping-list">
+            ${(rows.length ? rows : [{ folder: '华语', lang: 'zh' }]).map(rowHtml).join('')}
+          </div>
+          <div style="margin-top:4px">
+            <button type="button" id="fmap-add-row" class="btn btn-sm">+ 添加一条映射规则</button>
+          </div>
+        </div>
         <div class="track-sub">保存后将立即重新应用到当前已扫描文件列表，无需重扫磁盘。</div>
         <div class="form-actions">
           <button type="button" id="fmap-cancel" class="btn">取消</button>
@@ -130,22 +148,32 @@ export function createIngestView(app, state, ensureFfmpeg) {
         </div>
       </form>
     `);
+    const rowsBox = document.getElementById('fmap-rows');
+    const bindRemove = (scope) => {
+      scope.querySelectorAll('.fmap-remove').forEach((btn) => btn.addEventListener('click', () => {
+        btn.closest('.mapping-row')?.remove();
+      }));
+    };
+    bindRemove(rowsBox);
+    document.getElementById('fmap-add-row')?.addEventListener('click', () => {
+      const temp = document.createElement('div');
+      temp.innerHTML = rowHtml();
+      const row = temp.firstElementChild;
+      rowsBox?.appendChild(row);
+      bindRemove(row);
+      row.querySelector('.fmap-folder')?.focus();
+    });
     document.getElementById('fmap-cancel')?.addEventListener('click', app.closeDialog);
     document.getElementById('folder-map-form')?.addEventListener('submit', async (e) => {
       e.preventDefault();
       const fd = new FormData(e.currentTarget);
       const folderLangEnabled = fd.get('enabled') === 'on';
       const folderLangMap = {};
-      for (const rawLine of String(fd.get('rules') || '').split(/\r?\n/u)) {
-        const line = rawLine.trim();
-        if (!line || line.startsWith('#')) continue;
-        const eq = line.indexOf('=');
-        if (eq > 0) {
-          const k = line.slice(0, eq).trim();
-          const v = line.slice(eq + 1).trim();
-          if (k && v) folderLangMap[k] = v;
-        }
-      }
+      rowsBox?.querySelectorAll('.mapping-row').forEach((row) => {
+        const k = String(row.querySelector('.fmap-folder')?.value || '').trim();
+        const v = String(row.querySelector('.fmap-lang')?.value || '').trim();
+        if (k && v) folderLangMap[k] = v;
+      });
       try {
         const res = await api('/api/local/remap-languages', {
           method: 'POST',
@@ -194,14 +222,14 @@ export function createIngestView(app, state, ensureFfmpeg) {
               ${recentDirs.map((d) => `<button type="button" class="chip-btn recent-dir-btn" data-dir="${esc(d)}" title="${esc(d)}">${esc(d)}</button>`).join('')}
             </div>` : ''}
           <div id="ingest-action-row" class="toolbar-row ${state.scannedFiles.length ? '' : 'hidden'}">
-            <label class="check-row"><input type="checkbox" id="ingest-loudness" ${state.ffmpeg.available ? 'checked' : 'disabled'} /><span>入库时自动测响度</span></label>
+            <label class="check-row"><input type="checkbox" id="ingest-loudness" ${state.ffmpeg.available ? 'checked' : 'disabled'} /><span>入库时自动均衡音量（响度）</span></label>
             <select id="ingest-mode" class="btn btn-sm">
               <option value="auto">上传通道：自动（>100MB 走 R2 直传）</option>
               <option value="worker">强制经 Worker（≤100MB）</option>
               <option value="direct">强制 R2 S3 直传</option>
             </select>
             <div class="row-actions" style="margin-left:auto">
-              <button type="button" id="ingest-preloud-btn" class="btn btn-sm" ${state.ffmpeg.available && state.selectedLocalIds.size ? '' : 'disabled'}>先测响度</button>
+              <button type="button" id="ingest-preloud-btn" class="btn btn-sm" ${state.ffmpeg.available && state.selectedLocalIds.size ? '' : 'disabled'}>提前测算响度</button>
               <button type="button" id="ingest-ai-lang-btn" class="btn btn-sm" ${state.selectedLocalIds.size ? '' : 'disabled'}>AI 判语种</button>
               <button type="button" id="ingest-batch-meta-btn" class="btn btn-sm" ${state.selectedLocalIds.size ? '' : 'disabled'}>批量改标签</button>
               <button type="button" id="ingest-start-btn" class="btn btn-primary">开始入库（已选 ${state.selectedLocalIds.size} 首）</button>
@@ -312,7 +340,7 @@ export function createIngestView(app, state, ensureFfmpeg) {
         toast(err.message, 'error');
       } finally {
         btn.disabled = !state.ffmpeg.available || state.selectedLocalIds.size === 0;
-        btn.textContent = '先测响度';
+        btn.textContent = '提前测算响度';
       }
     });
     document.getElementById('ingest-ai-lang-btn')?.addEventListener('click', () => {
@@ -359,7 +387,7 @@ export function createIngestView(app, state, ensureFfmpeg) {
     if (preloudBtn) preloudBtn.disabled = !state.ffmpeg.available || count === 0;
 
     if (!state.scannedFiles.length) {
-      box.innerHTML = '<div class="empty-state">点击「选择文件夹」或输入本地目录路径后扫描，即可试听、先测响度、AI 判语种并一键入库。</div>';
+      box.innerHTML = '<div class="empty-state">点击「选择文件夹」或输入本地目录路径后扫描，即可试听、提前测算响度、AI 判语种并一键入库。</div>';
       return;
     }
 

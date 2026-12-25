@@ -317,6 +317,8 @@ export function createSettingsController(app) {
 
   function renderCfTab(panel, cfProfiles, instances) {
     const editing = editingCfId ? cfProfiles.find((c) => c.id === editingCfId) : null;
+    const activeInst = app.getState().activeInstance;
+    const canAutoLink = Boolean(!editing && activeInst && !activeInst.cfProfileId);
     const r2TokenUrl = editing?.accountId
       ? `https://dash.cloudflare.com/${editing.accountId}/r2/api-tokens`
       : 'https://dash.cloudflare.com/?to=/:account/r2/api-tokens';
@@ -376,6 +378,11 @@ export function createSettingsController(app) {
                   <input name="r2SecretAccessKey" type="password" placeholder="${editing?.savedR2SecretKey ? '已保存，留空不改' : '可选'}" />
                 </label>
               </div>
+              ${canAutoLink ? `
+              <label class="check-row">
+                <input type="checkbox" name="autoLinkCurrent" checked />
+                <span>保存后自动关联到当前站点「${esc(activeInst.name)}」并尝试读取绑定</span>
+              </label>` : ''}
               <div class="form-actions" style="justify-content:space-between">
                 <button type="button" id="cf-form-test-btn" class="btn btn-sm">测试当前 Token 权限</button>
                 <button type="submit" class="btn btn-primary">${editing ? '更新 CF 档案' : '保存新档案'}</button>
@@ -504,8 +511,9 @@ export function createSettingsController(app) {
     document.getElementById('cf-save-form')?.addEventListener('submit', async (e) => {
       e.preventDefault();
       const fd = new FormData(e.currentTarget);
+      const shouldAutoLink = canAutoLink && fd.get('autoLinkCurrent') === 'on';
       try {
-        await api('/api/cf-profiles', {
+        const saved = await api('/api/cf-profiles', {
           method: 'POST',
           body: {
             id: editing?.id,
@@ -516,7 +524,41 @@ export function createSettingsController(app) {
             r2SecretAccessKey: fd.get('r2SecretAccessKey') || undefined,
           },
         });
-        toast(editing ? 'CF 档案已更新。' : 'CF 档案已保存。');
+        let linkedMsg = '';
+        if (shouldAutoLink && saved?.profile?.id && activeInst?.id) {
+          try {
+            await api('/api/instances', {
+              method: 'POST',
+              body: {
+                id: activeInst.id,
+                name: activeInst.name,
+                baseUrl: activeInst.baseUrl,
+                username: activeInst.username,
+                cfProfileId: saved.profile.id,
+                workerName: activeInst.workerName || '',
+                d1DatabaseId: activeInst.d1DatabaseId || '',
+                r2Bucket: activeInst.r2Bucket || '',
+                r2Prefix: activeInst.r2Prefix || 'media',
+              },
+            });
+            linkedMsg = '并已自动关联到当前站点';
+            try {
+              const listRes = await api('/api/ops/cf/discover', {
+                method: 'POST',
+                body: { cfProfileId: saved.profile.id, listOnly: true },
+              });
+              const guessed = guessWorkerFromUrl(activeInst.baseUrl, listRes.workers || []);
+              if (guessed) {
+                await api('/api/ops/cf/discover', {
+                  method: 'POST',
+                  body: { cfProfileId: saved.profile.id, workerName: guessed, persist: true },
+                });
+                linkedMsg = `并已自动关联站点且读取「${guessed}」绑定`;
+              }
+            } catch { /* binding discovery is best-effort */ }
+          } catch { /* keep saved CF profile even if auto-link fails */ }
+        }
+        toast(editing ? 'CF 档案已更新。' : `CF 档案已保存${linkedMsg}。`);
         editingCfId = null;
         await app.refreshState();
         renderSettings('cf');

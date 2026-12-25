@@ -14,12 +14,64 @@ async function tryGetD1Client(session, store, fetchImpl) {
   };
 }
 
-function normalizeCoverUrl(coverRef) {
+export function normalizeCoverUrl(coverRef) {
   const raw = String(coverRef || '').trim();
   if (!raw) return '';
-  if (/^https?:\/\//iu.test(raw) || raw.startsWith('/media/')) return raw;
-  if (raw.startsWith('cover/')) return `/media/${raw}`;
+  if (/^https?:\/\//iu.test(raw)) return raw;
+  if (raw.startsWith('/media/cover/')) return `/media/covers/${raw.slice('/media/cover/'.length)}`;
+  if (raw.startsWith('/media/')) return raw;
+  if (raw.startsWith('cover/')) return `/media/covers/${raw.slice('cover/'.length)}`;
   return raw;
+}
+
+function normalizeEtag(etag) {
+  if (etag === undefined || etag === null || etag === '') return null;
+  return String(etag);
+}
+
+function hasExplicitVersion(body) {
+  return Number.isSafeInteger(body?.expectedRevision) && body.expectedRevision >= 0
+    && typeof body?.recordingVersion === 'string';
+}
+
+function versionTuple(source = {}, fallback = null) {
+  const revision = Number.isSafeInteger(source?.expectedRevision) && source.expectedRevision >= 0
+    ? source.expectedRevision
+    : (Number.isSafeInteger(fallback?.revision) && fallback.revision >= 0 ? fallback.revision : 0);
+  const recordingVersion = typeof source?.recordingVersion === 'string'
+    ? source.recordingVersion
+    : (typeof fallback?.recordingVersion === 'string' ? fallback.recordingVersion : '');
+  const etag = Object.hasOwn(source || {}, 'etag')
+    ? normalizeEtag(source.etag)
+    : normalizeEtag(fallback?.etag);
+  return { expectedRevision: revision, recordingVersion, etag };
+}
+
+async function resolveVersionTuple(session, trackId, body) {
+  if (hasExplicitVersion(body)) return versionTuple(body);
+  const ws = await session.remote.getLyricWorkspace(trackId);
+  return versionTuple(body, ws);
+}
+
+function sanitizeEditorLines(lines = []) {
+  return lines
+    .filter((line) => line && typeof line === 'object' && typeof line.text === 'string' && line.text.trim())
+    .map((line) => {
+      const clean = { text: line.text };
+      if (typeof line.time === 'number' && Number.isFinite(line.time) && line.time >= 0) clean.time = line.time;
+      if (typeof line.endTime === 'number' && Number.isFinite(line.endTime) && line.endTime >= 0) clean.endTime = line.endTime;
+      if (typeof line.tlyric === 'string') {
+        const tlyric = line.tlyric.replace(/[\r\n]+/gu, ' ').trim();
+        if (tlyric) clean.tlyric = tlyric;
+      }
+      if (Array.isArray(line.words)) clean.words = line.words;
+      return clean;
+    });
+}
+
+function extractLyricsLines(payload) {
+  const lines = payload?.lyrics?.lines;
+  return Array.isArray(lines) ? lines : [];
 }
 
 export async function handleLyricsRoutes({ request, response, url, session, store, tasks, fetchImpl, json, readJson }) {
@@ -39,12 +91,16 @@ export async function handleLyricsRoutes({ request, response, url, session, stor
         const res = await d1.client.queryD1(
           d1.databaseId,
           `SELECT t.id, t.source, t.title, t.artist_display, t.album_display, t.language,
-                  t.duration_sec, t.cover_ref, l.status AS lyric_status, l.updated_at AS lyric_updated_at
+                  t.duration_sec, t.cover_ref, t.recording_version,
+                  l.status AS lyric_status, l.source AS lyric_source, l.revision AS lyric_revision,
+                  l.r2_etag AS lyric_etag, l.has_translation, l.updated_at AS lyric_updated_at
            FROM tracks t
            LEFT JOIN lyric_records l ON l.track_id = t.id AND l.recording_version = t.recording_version
            WHERE t.availability <> 'deleted'
+             AND t.media_type = 'audio'
              AND (t.source = 'local' OR (t.cataloged_at IS NOT NULL AND t.source_verified_at IS NOT NULL))
              AND COALESCE(t.language, '') <> 'instrumental'
+             AND COALESCE(l.status, '') <> 'instrumental'
            ORDER BY COALESCE(t.cataloged_at, t.created_at) DESC, t.id ASC`,
         );
         const rows = (res?.[0]?.results || []).map((r) => ({
@@ -56,7 +112,12 @@ export async function handleLyricsRoutes({ request, response, url, session, stor
           language: r.language || '',
           duration: Number(r.duration_sec || 0),
           coverUrl: normalizeCoverUrl(r.cover_ref),
+          recordingVersion: r.recording_version || '',
           lyricStatus: r.lyric_status === 'ready' ? 'ready' : 'missing',
+          lyricSource: r.lyric_source || '',
+          lyricRevision: Number(r.lyric_revision || 0),
+          lyricEtag: r.lyric_etag || null,
+          hasTranslation: Boolean(r.has_translation),
           lyricUpdatedAt: r.lyric_updated_at || '',
         }));
         const missingCount = rows.filter((r) => r.lyricStatus !== 'ready').length;
@@ -104,44 +165,89 @@ export async function handleLyricsRoutes({ request, response, url, session, stor
   if (wsRoute && method === 'PUT') {
     const body = await readJson(request);
     const trackId = wsRoute[1];
+    if (Object.hasOwn(body, 'deltaMs')) {
+      let etag = normalizeEtag(body.etag);
+      if (!etag) {
+        const ws = await session.remote.getLyricWorkspace(trackId);
+        etag = normalizeEtag(ws?.etag);
+      }
+      if (!etag) throw new Error('该曲目当前没有可调整时间轴的歌词。');
+      const saved = await session.remote.saveTrackLyrics(trackId, {
+        deltaMs: Number(body.deltaMs),
+        etag,
+      });
+      return json(response, 200, saved);
+    }
+    if (body.reset === true) {
+      const version = await resolveVersionTuple(session, trackId, body);
+      const saved = await session.remote.saveTrackLyrics(trackId, {
+        reset: true,
+        ...version,
+      });
+      return json(response, 200, saved);
+    }
     if (typeof body.lrc === 'string') {
       const preview = await session.remote.previewTrackLyrics(trackId, { lrc: body.lrc });
-      const lines = preview?.lines || preview?.document?.lines || preview?.original?.lines;
-      if (!Array.isArray(lines) || !lines.length) throw new Error('解析 LRC 歌词失败，请检查文本格式。');
+      const lines = sanitizeEditorLines(extractLyricsLines(preview));
+      if (!lines.length) throw new Error('解析 LRC 歌词失败，请检查文本格式。');
+      const version = versionTuple(body, preview);
       const saved = await session.remote.saveTrackLyrics(trackId, {
-        etag: body.etag ?? preview.etag ?? '',
+        ...version,
         lines,
       });
       return json(response, 200, saved);
     }
-    const saved = await session.remote.saveTrackLyrics(trackId, body);
+    const version = await resolveVersionTuple(session, trackId, body);
+    const lines = sanitizeEditorLines(Array.isArray(body.lines) ? body.lines : []);
+    if (!lines.length) throw new Error('歌词内容不能为空。');
+    const saved = await session.remote.saveTrackLyrics(trackId, {
+      ...version,
+      lines,
+      ...(body.translationLanguage ? { translationLanguage: body.translationLanguage } : {}),
+      ...(body.offsetMs !== undefined ? { offsetMs: body.offsetMs } : {}),
+    });
     return json(response, 200, saved);
   }
 
   const rescrapeRoute = /^\/api\/lyrics\/track\/([A-Za-z0-9_-]+)\/rescrape$/u.exec(path);
   if (rescrapeRoute && method === 'POST') {
-    const body = await readJson(request);
-    const data = await session.remote.rescrapeTrackLyrics(rescrapeRoute[1], body);
+    const body = await readJson(request).catch(() => ({}));
+    const trackId = rescrapeRoute[1];
+    const version = await resolveVersionTuple(session, trackId, body);
+    const data = await session.remote.rescrapeTrackLyrics(trackId, version);
     return json(response, 200, data);
   }
 
   const candRoute = /^\/api\/lyrics\/track\/([A-Za-z0-9_-]+)\/candidates$/u.exec(path);
   if (candRoute && method === 'POST') {
-    const body = await readJson(request);
-    const data = await session.remote.listLyricCandidates(candRoute[1], body);
+    const body = await readJson(request).catch(() => ({}));
+    const data = await session.remote.listLyricCandidates(candRoute[1], {
+      title: body.title,
+      artist: body.artist,
+      source: body.source || 'all',
+    });
     return json(response, 200, data);
   }
 
   const applyRoute = /^\/api\/lyrics\/track\/([A-Za-z0-9_-]+)\/apply$/u.exec(path);
   if (applyRoute && method === 'POST') {
     const body = await readJson(request);
-    const data = await session.remote.applyLyricCandidate(applyRoute[1], body);
+    const trackId = applyRoute[1];
+    const version = await resolveVersionTuple(session, trackId, body);
+    const payload = {
+      ...version,
+      source: body.source,
+      providerLyricId: body.providerLyricId,
+      ...(body.searchTitle !== undefined ? { searchTitle: body.searchTitle } : {}),
+      ...(body.searchArtist !== undefined ? { searchArtist: body.searchArtist } : {}),
+    };
+    const data = await session.remote.applyLyricCandidate(trackId, payload);
     return json(response, 200, data);
   }
 
   const transRoute = /^\/api\/lyrics\/track\/([A-Za-z0-9_-]+)\/translate$/u.exec(path);
   if (transRoute && method === 'POST') {
-    const body = await readJson(request);
+    const body = await readJson(request).catch(() => ({}));
     const trackId = transRoute[1];
     const aiConfig = await store.getAiConfig();
     const apiKey = aiConfig.savedApiKey ? await store.getAiApiKey() : '';
@@ -149,7 +255,7 @@ export async function handleLyricsRoutes({ request, response, url, session, stor
 
     if (body.mode !== 'instance' && hasLocalAi) {
       const ws = await session.remote.getLyricWorkspace(trackId);
-      const lines = Array.isArray(body.lines) ? body.lines : (ws?.lines || []);
+      const lines = Array.isArray(body.lines) ? body.lines : extractLyricsLines(ws);
       if (!lines.length) throw new Error('该曲目当前没有可翻译的歌词。');
       const translatedLines = await translateLyricLinesLocal({
         config: aiConfig,
@@ -158,14 +264,20 @@ export async function handleLyricsRoutes({ request, response, url, session, stor
         targetLanguage: body.targetLanguage || 'zh-CN',
         fetchImpl,
       });
+      const version = versionTuple(body, ws);
       const saved = await session.remote.saveTrackLyrics(trackId, {
-        etag: body.etag ?? ws?.etag ?? '',
-        lines: translatedLines,
+        ...version,
+        lines: sanitizeEditorLines(translatedLines),
         translationLanguage: body.targetLanguage || 'zh-CN',
       });
       return json(response, 200, { mode: 'local-ai', result: saved });
     }
-    const remoteRes = await session.remote.translateTrackLyricsRemote(trackId, body);
+    const ws = await session.remote.getLyricWorkspace(trackId);
+    const resultRef = body.resultRef
+      || ws?.lyrics?.resultRef
+      || (ws?.etag ? `${ws.revision}.${ws.etag}` : '');
+    if (!resultRef) throw new Error('该曲目当前没有已保存的歌词，无法调用实例 AI 翻译。');
+    const remoteRes = await session.remote.translateTrackLyricsRemote(trackId, { resultRef });
     return json(response, 200, { mode: 'instance', result: remoteRes });
   }
 
@@ -190,14 +302,14 @@ export async function handleLyricsRoutes({ request, response, url, session, stor
         ctx.signal.throwIfAborted();
         const label = `${item.title || item.id}${item.artist ? ` - ${item.artist}` : ''}`;
         try {
-          const wsBefore = await session.remote.getLyricWorkspace(item.id).catch(() => ({}));
-          await session.remote.rescrapeTrackLyrics(item.id, { etag: wsBefore?.etag || '' });
+          const wsBefore = await session.remote.getLyricWorkspace(item.id);
+          await session.remote.rescrapeTrackLyrics(item.id, versionTuple(wsBefore, wsBefore));
           succeeded += 1;
           let extra = '';
           if (autoTranslate && hasLocalAi && item.language && item.language !== 'zh' && item.language !== 'instrumental') {
             try {
               const wsAfter = await session.remote.getLyricWorkspace(item.id);
-              const lines = wsAfter?.lines || [];
+              const lines = extractLyricsLines(wsAfter);
               if (lines.length && !lines.some((l) => l.tlyric)) {
                 const translated = await translateLyricLinesLocal({
                   config: aiConfig,
@@ -208,8 +320,8 @@ export async function handleLyricsRoutes({ request, response, url, session, stor
                   signal: ctx.signal,
                 });
                 await session.remote.saveTrackLyrics(item.id, {
-                  etag: wsAfter.etag || '',
-                  lines: translated,
+                  ...versionTuple(wsAfter, wsAfter),
+                  lines: sanitizeEditorLines(translated),
                   translationLanguage: 'zh-CN',
                 });
                 translatedCount += 1;

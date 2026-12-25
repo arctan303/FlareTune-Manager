@@ -101,6 +101,13 @@ export class CloudflareClient {
     return Array.isArray(result?.items) ? result.items : (Array.isArray(result) ? result : []);
   }
 
+  async listWorkerDeployments(workerName) {
+    const name = encodeURIComponent(String(workerName || '').trim());
+    if (!name) throw new Error('请指定 Worker 名称。');
+    const result = await this.request(`/accounts/${this.accountId}/workers/scripts/${name}/deployments`);
+    return Array.isArray(result?.deployments) ? result.deployments : (Array.isArray(result) ? result : []);
+  }
+
   async deployWorkerVersion(workerName, versionId, { message = 'FlareTune Manager deployment' } = {}) {
     const name = encodeURIComponent(String(workerName || '').trim());
     return this.request(`/accounts/${this.accountId}/workers/scripts/${name}/deployments`, {
