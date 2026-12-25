@@ -137,7 +137,7 @@ function normalizeTrackUpdatePayload(id, input) {
   const isLocal = String(id).startsWith('trk_loc_');
   const allowed = isLocal
     ? ['title', 'artist', 'album', 'language', 'year', 'duration', 'trackNumber', 'discNumber', 'coverRef', 'artistIds', 'albumId', 'mediaRef']
-    : ['title', 'language', 'coverRef'];
+    : ['title', 'artistIds', 'artistCredits', 'artist', 'albumId', 'album', 'language', 'coverRef'];
   const payload = {};
   for (const key of allowed) {
     if (input[key] !== undefined) payload[key] = input[key];

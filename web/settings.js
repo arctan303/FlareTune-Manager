@@ -79,30 +79,46 @@ export function createSettingsController(app) {
     const cfOpts = ['<option value="">不关联 Cloudflare 档案</option>', ...cfProfiles.map(
       (c) => `<option value="${esc(c.id)}" ${activeCfId === c.id ? 'selected' : ''}>${esc(c.name)} (${esc(c.accountId.slice(0, 8))}...)</option>`,
     )].join('');
+    const state = app.getState();
     const workerDashUrl = activeCf?.accountId
       ? `https://dash.cloudflare.com/${activeCf.accountId}/workers-and-pages`
       : CF_DASH_URL;
     const cliPwd = `npx flaretune-manager secret set "${inst.name}" --password`;
+    const cliSetup = `npx flaretune-manager secret set "${inst.name}" --setup-secret`;
 
     panel.innerHTML = `
       <div class="settings-grid">
         <div class="section-card">
           <div class="section-card-head">
-            <h2>实例凭据与资源绑定</h2>
-            <span class="source-pill ok">管理员已连接</span>
+            <h2>实例凭据与资源绑定（L1 / L2 / L3）</h2>
+            <div class="row-actions" style="gap:6px">
+              <span class="source-pill ${state.loggedIn ? 'ok' : 'warn'}">${state.loggedIn ? 'L1 管理员已登录' : '运维直连模式'}</span>
+              ${!state.loggedIn ? '<button type="button" id="set-quick-login-btn" class="btn btn-sm">登录管理员</button>' : ''}
+            </div>
           </div>
           <form id="cur-inst-form" class="form-stack">
             <div class="form-row-2">
               <label class="field"><span>实例名称</span><input name="name" value="${esc(val('name'))}" required /></label>
-              <label class="field"><span>管理员账号</span><input name="username" value="${esc(val('username'))}" required /></label>
+              <label class="field"><span>L1 管理员账号（运维直连可留空）</span><input name="username" value="${esc(val('username'))}" /></label>
             </div>
             <label class="field"><span>实例地址</span><input name="baseUrl" type="url" value="${esc(val('baseUrl'))}" required /></label>
+            <div class="form-row-2">
+              <label class="field">
+                <span>L1 管理员密码（${inst.savedPassword ? '已保存，留空不改' : '未保存'}）</span>
+                <input name="password" type="password" placeholder="留空保持当前密码" />
+              </label>
+              <label class="field">
+                <span>L2 升级/初始化密钥 SETUP_SECRET（${inst.savedSetupSecret ? '已保存，留空不改' : '未保存'}）</span>
+                <input name="setupSecret" type="password" placeholder="对应 Worker Secret SETUP_SECRET" />
+              </label>
+            </div>
+            ${inst.savedSetupSecret ? `
+              <div class="row-actions" style="justify-content:flex-end;margin-top:-4px">
+                <button type="button" id="set-clear-setup-btn" class="btn btn-sm">清除已保存的 SETUP_SECRET</button>
+              </div>
+            ` : ''}
             <label class="field">
-              <span>管理员密码（${inst.savedPassword ? '已保存，留空不改' : '未保存'}）</span>
-              <input name="password" type="password" placeholder="留空保持当前密码" />
-            </label>
-            <label class="field">
-              <span>关联 Cloudflare 凭据档案（用于备份 / 升级 / 存储巡检）</span>
+              <span>L3 关联 Cloudflare 凭据档案（用于备份 / 一键升级 / 回滚 / 巡检）</span>
               <select name="cfProfileId" id="set-cf-select">${cfOpts}</select>
             </label>
             <div class="form-row-2">
@@ -142,10 +158,11 @@ export function createSettingsController(app) {
 
         <div>
           <div class="guide-card">
-            <h3>两层凭据说明</h3>
+            <h3>三层凭据说明（对应左下角 3 个状态点）</h3>
             <ol class="guide-steps">
-              <li><strong>管理员账号</strong>：解锁全量曲库（歌曲 / 歌手 / 专辑 / 合并）、批量入库与本地响度补算。</li>
-              <li><strong>Cloudflare 凭据档案（可选）</strong>：解锁 D1 备份与迁移、Worker 升级回滚、R2 一致性巡检与三方封面恢复；同账号多实例可共享同一条 CF 档案。</li>
+              <li><strong>L1 管理员账号</strong>：解锁全量曲库（歌曲 / 歌手 / 专辑 / 总歌手 / 歌词）、批量入库与响度补算。</li>
+              <li><strong>L2 <code>SETUP_SECRET</code></strong>：对应 Cloudflare Worker 的 <code>SETUP_SECRET</code> Secret，用于在一键升级向导中驱动服务端跨代数据库迁移（站点处于 <code>upgrade_required</code> / <code>503</code> 时无需 L1 登录即可使用）。</li>
+              <li><strong>L3 Cloudflare 凭据档案</strong>：解锁 D1 强制备份、老歌手写真 R2 无损搬迁、预构建包部署、Worker 一键回滚与存储巡检；同账号多实例可共享同一条 CF 档案。</li>
             </ol>
             <div class="guide-links">
               <a class="btn btn-sm" href="${esc(workerDashUrl)}" target="_blank" rel="noreferrer">打开 CF Workers 控制台 ↗</a>
@@ -154,14 +171,25 @@ export function createSettingsController(app) {
           </div>
 
           <div class="guide-card">
-            <h3>命令行快捷修改密码</h3>
-            <div class="track-sub">支持交互式隐藏输入或通过管道加 <code>--stdin</code>，不留明文记录：</div>
+            <h3>命令行安全写入密钥</h3>
+            <div class="track-sub">默认隐藏输入或通过管道加 <code>--stdin</code>，不留终端历史明文：</div>
             <div class="code-copy-row"><code>${esc(cliPwd)}</code><button type="button" class="btn btn-sm" data-copy="${esc(cliPwd)}">复制</button></div>
+            <div class="code-copy-row"><code>${esc(cliSetup)}</code><button type="button" class="btn btn-sm" data-copy="${esc(cliSetup)}">复制</button></div>
           </div>
         </div>
       </div>
     `;
     bindCopyButtons(panel);
+    document.getElementById('set-quick-login-btn')?.addEventListener('click', () => app.openQuickAdminLogin?.());
+    document.getElementById('set-clear-setup-btn')?.addEventListener('click', async () => {
+      if (!confirm('确定清除本地保存的 L2 SETUP_SECRET？')) return;
+      try {
+        await api('/api/instances', { method: 'POST', body: { id: inst.id, clearSetupSecret: true } });
+        toast('已清除本地保存的 SETUP_SECRET。');
+        await app.refreshState();
+        renderSettings('current');
+      } catch (err) { toast(err.message, 'error'); }
+    });
 
     const cfSelect = document.getElementById('set-cf-select');
     const workerPicker = document.getElementById('set-worker-picker');
@@ -293,7 +321,9 @@ export function createSettingsController(app) {
             name: fd.get('name'),
             baseUrl: fd.get('baseUrl'),
             username: fd.get('username'),
+            allowEmptyUsername: true,
             password: fd.get('password') || undefined,
+            setupSecret: String(fd.get('setupSecret') || '').trim() || undefined,
             cfProfileId: fd.get('cfProfileId') || null,
             workerName: fd.get('workerName') || '',
             d1DatabaseId: fd.get('d1DatabaseId') || '',
@@ -704,11 +734,12 @@ export function createSettingsController(app) {
                 <div class="section-card-head" style="margin-bottom:4px">
                   <strong>${esc(inst.name)} ${isCurrent ? '<span class="source-pill ok">当前</span>' : ''}</strong>
                   <div class="row-actions" style="gap:6px">
+                    ${!isCurrent ? `<button type="button" class="btn btn-sm inst-ops-btn" data-id="${esc(inst.id)}">运维直连</button>` : ''}
                     ${!isCurrent ? `<button type="button" class="btn btn-primary btn-sm inst-switch-btn" data-id="${esc(inst.id)}">切换连接</button>` : ''}
                     ${!isCurrent ? `<button type="button" class="btn btn-danger btn-sm inst-del-btn" data-id="${esc(inst.id)}">删除</button>` : ''}
                   </div>
                 </div>
-                <div class="track-sub">${esc(inst.baseUrl)} · 管理员：${esc(inst.username)} · CF：${esc(cf?.name || '未关联')}</div>
+                <div class="track-sub">${esc(inst.baseUrl)} · 管理员：${esc(inst.username || '未填')} · L2：${inst.savedSetupSecret ? '已配置' : '未配置'} · CF：${esc(cf?.name || '未关联')}</div>
               </div>`;
           }).join('')}
         </div>
@@ -729,6 +760,7 @@ export function createSettingsController(app) {
       </div>
     `;
 
+    panel.querySelectorAll('.inst-ops-btn').forEach((btn) => btn.addEventListener('click', () => app.connectOps?.({ instanceId: btn.dataset.id }, 'worker')));
     panel.querySelectorAll('.inst-switch-btn').forEach((btn) => btn.addEventListener('click', () => app.switchInstance(btn.dataset.id)));
     panel.querySelectorAll('.inst-del-btn').forEach((btn) => btn.addEventListener('click', async () => {
       if (!confirm('确定删除该实例档案及其本地保存的密钥？')) return;

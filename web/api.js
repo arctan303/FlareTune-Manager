@@ -198,8 +198,9 @@ export function instanceStateLabel(state) {
   const raw = String(state || '').trim().toLowerCase();
   if (!raw) return '—';
   if (raw === 'ready') return '运行正常';
-  if (raw === 'needs_setup' || raw === 'uninitialized') return '待初始化';
-  if (raw === 'needs_migration' || raw === 'migration_required') return '需升级数据库';
+  if (raw === 'setup_required' || raw === 'needs_setup' || raw === 'uninitialized') return '待初始化';
+  if (raw === 'upgrade_required' || raw === 'needs_migration' || raw === 'migration_required') return '需升级数据库';
+  if (raw === 'recovery_required') return '需恢复/修复';
   if (raw === 'unreachable') return '无法连接';
   return String(state);
 }

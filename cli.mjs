@@ -13,8 +13,8 @@ function helpText() {
 用法：
   flaretune-manager [start] [--port <端口>] [--no-open]
   flaretune-manager profile list
-  flaretune-manager secret set <实例名或ID> --password [--stdin]
-  flaretune-manager secret clear <实例名或ID> --password
+  flaretune-manager secret set <实例名或ID> --password | --setup-secret [--stdin]
+  flaretune-manager secret clear <实例名或ID> --password | --setup-secret
   flaretune-manager cf list
   flaretune-manager cf set <CF档案名或ID> --api-token | --r2-access-key | --r2-secret-key [--stdin]
   flaretune-manager cf clear <CF档案名或ID> --api-token | --r2-key
@@ -101,8 +101,9 @@ export async function runManagerCli(argv, {
       const flags = [
         inst.savedPassword ? 'Admin✓' : 'Admin-',
         cf?.savedApiToken ? `CF✓(${cf.name})` : 'CF-',
+        inst.savedSetupSecret ? 'Setup✓' : 'Setup-',
       ].join(' ');
-      stdout.write(`${inst.name}  ${inst.baseUrl}  user=${inst.username}  [${flags}]\n`);
+      stdout.write(`${inst.name}  ${inst.baseUrl}  user=${inst.username || '-'}  [${flags}]\n`);
     }
     return 0;
   }
@@ -111,21 +112,26 @@ export async function runManagerCli(argv, {
     const action = args[1];
     const target = args[2];
     if (!target || target.startsWith('--')) throw new Error('请指定实例名称或 ID。');
-    const field = args.includes('--password') ? 'password' : '';
-    if (!field) throw new Error('请指定 --password。');
+    const hasPassword = args.includes('--password');
+    const hasSetupSecret = args.includes('--setup-secret');
+    if (hasPassword === hasSetupSecret) {
+      throw new Error('请指定 --password 或 --setup-secret（二选一）。');
+    }
+    const field = hasPassword ? 'password' : 'setupSecret';
+    const label = field === 'password' ? '管理员密码' : 'SETUP_SECRET';
     if (action === 'clear') {
       const updated = await store.clearInstanceSecret(target, field);
-      stdout.write(`已清除实例「${updated.name}」的管理员密码。\n`);
+      stdout.write(`已清除实例「${updated.name}」的${label}。\n`);
       return 0;
     }
     const value = await readSecretInput({
-      prompt: `请输入实例「${target}」的新管理员密码：`,
+      prompt: `请输入实例「${target}」的新${label}：`,
       useStdin: args.includes('--stdin'),
       stdin,
       stdout,
     });
     const updated = await store.setInstanceSecret(target, field, value);
-    stdout.write(`已更新实例「${updated.name}」的管理员密码。\n`);
+    stdout.write(`已更新实例「${updated.name}」的${label}。\n`);
     return 0;
   }
 

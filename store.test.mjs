@@ -121,6 +121,18 @@ test('CLI manages instance secrets and Cloudflare tokens via --stdin without lea
     assert.equal(await store.getInstanceSecret(inst.id, 'password'), 'new-secret-pass');
     assert.doesNotMatch(out1.text(), /new-secret-pass/);
 
+    // Update instance setupSecret via --stdin (L2)
+    const outSetup = captureStream();
+    const codeSetup = await runManagerCli(['secret', 'set', 'Production', '--setup-secret', '--stdin'], {
+      store,
+      stdin: Readable.from(['setup-secret-xyz\n']),
+      stdout: outSetup.stream,
+      stderr: captureStream().stream,
+    });
+    assert.equal(codeSetup, 0);
+    assert.equal(await store.getInstanceSecret(inst.id, 'setupSecret'), 'setup-secret-xyz');
+    assert.doesNotMatch(outSetup.text(), /setup-secret-xyz/);
+
     // Update CF API token via --stdin
     const code3 = await runManagerCli(['cf', 'set', 'PrimaryCF', '--api-token', '--stdin'], {
       store,
@@ -134,14 +146,18 @@ test('CLI manages instance secrets and Cloudflare tokens via --stdin without lea
     // profile list and cf list print readiness badges without plaintext secrets
     const listOut = captureStream();
     await runManagerCli(['profile', 'list'], { store, stdout: listOut.stream, stderr: captureStream().stream });
-    assert.match(listOut.text(), /Production.*Admin✓ CF✓\(PrimaryCF\)/);
-    assert.doesNotMatch(listOut.text(), /new-secret-pass|rotated-cf-token/);
+    assert.match(listOut.text(), /Production.*Admin✓ CF✓\(PrimaryCF\) Setup✓/);
+    assert.doesNotMatch(listOut.text(), /new-secret-pass|rotated-cf-token|setup-secret-xyz/);
 
-    // Clear password
+    // Clear password and setupSecret
     await runManagerCli(['secret', 'clear', 'Production', '--password'], {
       store, stdout: captureStream().stream, stderr: captureStream().stream,
     });
     assert.equal(await store.getInstanceSecret(inst.id, 'password'), null);
+    await runManagerCli(['secret', 'clear', 'Production', '--setup-secret'], {
+      store, stdout: captureStream().stream, stderr: captureStream().stream,
+    });
+    assert.equal(await store.getInstanceSecret(inst.id, 'setupSecret'), null);
   } finally {
     await rm(dir, { recursive: true, force: true });
   }

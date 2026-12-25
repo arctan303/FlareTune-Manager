@@ -98,10 +98,17 @@ export class RemoteInstance {
     try { parsed = text ? JSON.parse(text) : null; }
     catch { /* non-JSON upstream error */ }
     if (!response.ok || parsed?.ok === false) {
-      const message = parsed?.message || parsed?.error || `远端实例返回 HTTP ${response.status}`;
+      const errObj = parsed?.error && typeof parsed.error === 'object' ? parsed.error : null;
+      const message = parsed?.message
+        || errObj?.message
+        || (typeof parsed?.error === 'string' ? parsed.error : '')
+        || `远端实例返回 HTTP ${response.status}`;
+      const code = errObj?.code
+        || (typeof parsed?.error === 'string' ? parsed.error : '')
+        || `HTTP_${response.status}`;
       throw new RemoteInstanceError(message, {
         status: response.status,
-        code: parsed?.error || `HTTP_${response.status}`,
+        code,
         body: parsed,
       });
     }
@@ -114,6 +121,28 @@ export class RemoteInstance {
 
   async health() {
     return this.json('/api/health');
+  }
+
+  async upgradeStatus(setupSecret) {
+    const secret = String(setupSecret || '').trim();
+    if (!secret) throw new RemoteInstanceError('请先配置该实例的 L2 SETUP_SECRET。', { status: 400, code: 'SETUP_SECRET_REQUIRED' });
+    return this.json('/api/instance/upgrade/status', {
+      method: 'GET',
+      headers: { 'X-FlareTune-Setup-Secret': secret },
+    });
+  }
+
+  async upgradeStep(setupSecret, { step } = {}) {
+    const secret = String(setupSecret || '').trim();
+    if (!secret) throw new RemoteInstanceError('请先配置该实例的 L2 SETUP_SECRET。', { status: 400, code: 'SETUP_SECRET_REQUIRED' });
+    return this.json('/api/instance/upgrade/step', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-FlareTune-Setup-Secret': secret,
+      },
+      body: JSON.stringify(step ? { step } : {}),
+    });
   }
 
   async login(username, password) {

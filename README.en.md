@@ -31,39 +31,64 @@
 
 ## Built for Heavy Local Management
 
-- **Multi-source catalog & batch lyrics.** Manage local and enabled third-party tracks, artists, and albums from a desktop web panel, with cross-page artist-group merging and photo management, local audio/cover replacement, built-in preview playback, a lyrics workbench, bulk lyrics fetching and translation, and CSV/JSON export.
+- **Guided one-click upgrade wizard (Scheme A).** Pull official prebuilt bundles from GitHub Releases (with `.sha256` verification) or import a local `.tar.gz` archive. Automatically runs preflight binding checks, creates a mandatory FTS5-compatible local D1 `.sql` backup, losslessly migrates legacy `v1.0.4` R2 artist photos to the fixed `v1.1.0` key layout, uploads Workers Assets and Worker/Wasm modules while preserving all bindings (including Durable Objects and Secrets), drives step-by-step server migrations using L2 `SETUP_SECRET`, verifies `/api/instance/status` and `/api/health`, and offers one-click rollback to the previous Worker version if any step fails.
+- **Three-tier keychain credentials & decoupled ops mode.** Store L1 Admin passwords, L2 `SETUP_SECRET`, and L3 Cloudflare API tokens / R2 keys securely in your OS keychain. Maintenance, backup, upgrade, and rollback panels remain directly accessible via **Ops Direct Mode** even when an instance returns `503`, `upgrade_required`, `setup_required`, or `recovery_required`.
+- **Multi-source catalog & batch lyrics.** Manage Local, YouTube Music, and KuGou Music tracks (including editing artists and albums on cataloged external tracks), artists, artist groups, pinned artist photos, local audio/cover replacement, built-in preview playback, lyrics workbench, bulk lyrics scraping and translation, and CSV/JSON export.
 - **Local batch ingest & loudness backfill.** Scan local folders, detect duplicates, and batch-edit tags before upload. Measure EBU R128 loudness with local FFmpeg; files up to 100 MB upload through the Worker, while larger files switch to R2 direct upload once R2 keys are configured.
 - **Independent local AI batch jobs.** Configure an OpenAI-compatible endpoint, Gemini, or Ollama locally to run bulk language tagging and lyric translation without hitting Worker execution-time limits, or fall back to instance AI when preferred.
-- **Backups, rollbacks & storage audits.** Optionally connect a Cloudflare credential profile to export FTS5-compatible local D1 `.sql` backups, run migration SQL, inspect and roll back Worker versions in one click, audit D1/R2 consistency, recover missing external covers, and clean up R2 orphans.
+- **Backups, rollbacks & storage audits.** Export directly restorable FTS5-compatible local D1 `.sql` backups, inspect and roll back Worker versions in one click, audit D1/R2 consistency, recover missing external covers across sources, and clean up R2 orphans.
 
 ## Quick Start
 
 Requires Node.js `^22.18.0` or `>=24.11.0`. For loudness measurement, install [FFmpeg](https://ffmpeg.org/) on `PATH` (or point `FLARETUNE_FFMPEG` to it).
 
-1. Start the local service (listens on `127.0.0.1` only and opens your browser automatically):
+### Option 1: Run via npm (recommended)
 
-   ```bash
-   npx flaretune-manager
-   ```
+Listens on `127.0.0.1` only and opens your browser automatically:
 
-   Or install globally for frequent use:
+```bash
+npx flaretune-manager
+```
 
-   ```bash
-   npm install -g flaretune-manager
-   flaretune-manager
-   ```
+Or install globally for frequent use:
 
-2. Enter your FlareTune instance URL and admin credentials to connect (passwords can be saved to your OS keychain).
-3. Start managing your library and ingesting tracks. To unlock D1 backups, Worker rollback, storage audits, or `>100 MB` direct uploads, add a Cloudflare profile under **Settings → Cloudflare Credential Pool**.
+```bash
+npm install -g flaretune-manager
+flaretune-manager
+```
 
-> For Cloudflare API Token permissions, CLI commands, feature walkthroughs, and the local security model, see the [FlareTune Manager Guide](https://flaretune.arcinks.com/en/docs/manager/).
+### Option 2: Prebuilt GitHub Release Archive
 
-## Local Development
+Download `flaretune-manager-v1.1.0.tar.gz` or `flaretune-manager-v1.1.0.zip` from the [Releases page](https://github.com/arctan303/FlareTune-Manager/releases) (includes production dependencies, ready to run):
+
+```bash
+tar -xzf flaretune-manager-v1.1.0.tar.gz
+cd flaretune-manager-v1.1.0
+node cli.mjs start
+```
+
+### Useful CLI Commands
+
+Interactive hidden input by default, or pipe via `--stdin` to avoid leaving secrets in shell history:
+
+```bash
+flaretune-manager profile list
+flaretune-manager secret set <instance> --password [--stdin]
+flaretune-manager secret set <instance> --setup-secret [--stdin]
+flaretune-manager secret clear <instance> --password | --setup-secret
+flaretune-manager cf list
+flaretune-manager cf set <cf-profile> --api-token | --r2-access-key | --r2-secret-key [--stdin]
+```
+
+> For Cloudflare API Token permissions, three-tier credentials, guided upgrade steps, and the local security model, see the [FlareTune Manager Guide](https://flaretune.arcinks.com/en/docs/manager/).
+
+## Local Development & Packaging
 
 ```bash
 npm install
-npm run dev   # Start local server without opening a browser
-npm test      # Run tests
+npm run dev          # Start local server without opening a browser
+npm test             # Run all tests
+npm run pack:release # Build cross-platform .tar.gz / .zip / .sha256 archives in output/
 ```
 
 ## Contributing & License

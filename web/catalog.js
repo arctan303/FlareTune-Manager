@@ -219,15 +219,13 @@ export function createCatalogController(app) {
 
     app.openDialog(`批量编辑（已选 ${items.length} 首）`, `
       <form id="batch-edit-form" class="form-stack">
-        <div class="readonly-box">已选：本地源 ${localCount} 首${extCount ? `，三方源 ${extCount} 首（三方源仅修改语种，歌手与专辑自动跳过）` : ''}</div>
+        <div class="readonly-box">已选：本地源 ${localCount} 首${extCount ? `，三方已入库 ${extCount} 首（均支持批量修改语种、歌手与专辑）` : ''}</div>
         <label class="field"><span>统一语种</span>${langSelectHtml('language', '__keep__', true)}</label>
-        ${localCount ? `
-          <div class="modal-section">
-            <div class="modal-section-title">仅对本地源曲目生效（留空不改）</div>
-            <div class="field"><span>统一关联歌手</span><div id="batch-artist-picker"></div></div>
-            <div class="field"><span>统一关联专辑</span><div id="batch-album-picker"></div></div>
-          </div>
-        ` : ''}
+        <div class="modal-section">
+          <div class="modal-section-title">关联实体（留空不改）</div>
+          <div class="field"><span>统一关联歌手</span><div id="batch-artist-picker"></div></div>
+          <div class="field"><span>统一关联专辑</span><div id="batch-album-picker"></div></div>
+        </div>
         <div class="form-actions" style="justify-content:space-between">
           <button type="button" id="batch-delete-btn" class="btn btn-danger">批量删除 / 移出</button>
           <div class="row-actions">
@@ -238,19 +236,18 @@ export function createCatalogController(app) {
       </form>
     `);
 
-    if (localCount) {
-      mountMultiArtistPicker(document.getElementById('batch-artist-picker'), {
-        initialArtists: [],
-        onChange: (list) => { batchArtists = list.length ? list : null; },
-      });
-      mountSingleEntityPicker(document.getElementById('batch-album-picker'), {
-        kind: 'album',
-        source: 'local',
-        initial: null,
-        placeholder: '搜索本地专辑（留空不改）…',
-        onChange: (alb) => { batchAlbum = alb; },
-      });
-    }
+    mountMultiArtistPicker(document.getElementById('batch-artist-picker'), {
+      initialArtists: [],
+      source: 'all',
+      onChange: (list) => { batchArtists = list.length ? list : null; },
+    });
+    mountSingleEntityPicker(document.getElementById('batch-album-picker'), {
+      kind: 'album',
+      source: 'all',
+      initial: null,
+      placeholder: '搜索专辑（留空不改）…',
+      onChange: (alb) => { batchAlbum = alb; },
+    });
 
     document.getElementById('batch-cancel-btn')?.addEventListener('click', app.closeDialog);
     document.getElementById('batch-edit-form')?.addEventListener('submit', async (e) => {
@@ -295,7 +292,11 @@ export function createCatalogController(app) {
     const isExternal = Boolean(track.source && track.source !== 'local');
     let coverPatch = { mode: 'keep', coverRef: null };
     let selectedArtists = extractInitialArtists(track);
+    const initialArtistKey = selectedArtists.map((a) => a.id).join(',');
+    let artistsTouched = false;
     let selectedAlbum = track.albumId ? { id: track.albumId, name: track.album || track.albumId } : null;
+    const initialAlbumId = selectedAlbum?.id || null;
+    let albumTouched = false;
     const gain = track.trackGainDb ?? track.loudness?.trackGainDb;
 
     app.openDialog(isExternal ? '编辑三方已入库曲目' : '编辑本地曲目', `
@@ -309,19 +310,15 @@ export function createCatalogController(app) {
       <form id="single-edit-form" class="form-stack">
         <div class="field"><span>封面</span><div id="track-cover-field"></div></div>
         <label class="field"><span>歌名</span><input name="title" value="${esc(track.title)}" required /></label>
+        <div class="field"><span>关联歌手（支持多歌手与排序）</span><div id="track-artist-picker"></div></div>
+        <div class="field"><span>关联专辑</span><div id="track-album-picker"></div></div>
         ${isExternal ? `
-          <div class="form-row-2">
-            <div class="field"><span>歌手（三方只读）</span><div class="readonly-box">${esc(track.artist || '未知歌手')}</div></div>
-            <div class="field"><span>专辑（三方只读）</span><div class="readonly-box">${esc(track.album || '—')}</div></div>
-          </div>
           <div class="readonly-box" style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap">
-            <span>三方曲目仅支持修改歌名、语种与封面；同名歌手可在「歌手」页归并。</span>
+            <span>已入库三方曲目支持修改歌名、歌手、专辑、语种与封面；跨源同名歌手可在「歌手」页归并。</span>
             <button type="button" id="dlg-go-artists" class="btn btn-sm">前往歌手页 →</button>
           </div>
           <label class="field"><span>语种</span>${langSelectHtml('language', track.language || '')}</label>
         ` : `
-          <div class="field"><span>关联歌手（支持多歌手与排序）</span><div id="track-artist-picker"></div></div>
-          <div class="field"><span>关联专辑</span><div id="track-album-picker"></div></div>
           <div class="form-row-2">
             <label class="field"><span>语种</span>${langSelectHtml('language', track.language || '')}</label>
             <label class="field"><span>时长（秒）</span><input name="duration" type="number" min="0" value="${esc(track.duration ?? '')}" /></label>
@@ -363,18 +360,26 @@ export function createCatalogController(app) {
       app.navigate('catalog', 'artists');
     });
 
+    mountMultiArtistPicker(document.getElementById('track-artist-picker'), {
+      initialArtists: selectedArtists,
+      source: 'all',
+      onChange: (list) => {
+        selectedArtists = list;
+        artistsTouched = list.map((a) => a.id).join(',') !== initialArtistKey;
+      },
+    });
+    mountSingleEntityPicker(document.getElementById('track-album-picker'), {
+      kind: 'album',
+      source: 'all',
+      initial: selectedAlbum,
+      placeholder: '搜索专辑或输入新本地专辑名快建…',
+      onChange: (alb) => {
+        selectedAlbum = alb;
+        albumTouched = (alb?.id || null) !== initialAlbumId;
+      },
+    });
+
     if (!isExternal) {
-      mountMultiArtistPicker(document.getElementById('track-artist-picker'), {
-        initialArtists: selectedArtists,
-        onChange: (list) => { selectedArtists = list; },
-      });
-      mountSingleEntityPicker(document.getElementById('track-album-picker'), {
-        kind: 'album',
-        source: 'local',
-        initial: selectedAlbum,
-        placeholder: '搜索本地专辑或输入新专辑名快建…',
-        onChange: (alb) => { selectedAlbum = alb; },
-      });
       document.getElementById('replace-audio-input')?.addEventListener('change', async (e) => {
         const file = e.target.files?.[0];
         if (!file) return;
@@ -443,6 +448,9 @@ export function createCatalogController(app) {
         body.trackNumber = trkRaw ? Number(trkRaw) : null;
         const dscRaw = String(fd.get('discNumber') || '').trim();
         body.discNumber = dscRaw ? Number(dscRaw) : null;
+      } else {
+        if (artistsTouched) body.artistIds = selectedArtists.map((a) => a.id);
+        if (albumTouched) body.albumId = selectedAlbum ? selectedAlbum.id : null;
       }
       try {
         const res = await api(`/api/catalog/tracks/${encodeURIComponent(track.id)}`, { method: 'PUT', body });

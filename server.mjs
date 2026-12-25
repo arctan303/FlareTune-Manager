@@ -61,12 +61,15 @@ export async function createManagerServer({
 } = {}) {
   const sessions = new Map();
   const tasks = new TaskQueue();
+  const stagedBundles = new Map();
   const appCsrf = randomBytes(24).toString('base64url');
 
   const retireSession = async (session, token) => {
     session.localFolder.invalidate();
     tasks.cancelAll(session.instanceId);
-    await session.remote.logout().catch(() => {});
+    if (session.mode === 'admin') {
+      await session.remote.logout().catch(() => {});
+    }
     sessions.delete(token);
   };
 
@@ -106,8 +109,10 @@ export async function createManagerServer({
         return json(response, 200, {
           version: MANAGER_VERSION,
           csrf: localCsrf,
-          loggedIn: Boolean(session),
-          account: session?.remote.account || null,
+          loggedIn: Boolean(session && session.mode === 'admin'),
+          opsConnected: Boolean(session),
+          connectionMode: session ? session.mode : 'disconnected',
+          account: session?.mode === 'admin' ? (session.remote.account || null) : null,
           activeInstance,
           lastInstanceId,
           hasActiveTasks: session ? tasks.hasActive(session.instanceId) : false,
@@ -168,8 +173,9 @@ export async function createManagerServer({
         return json(response, 200, { ok: true });
       }
 
-      if (url.pathname === '/api/connect' && method === 'POST') {
+      if ((url.pathname === '/api/connect-ops' || url.pathname === '/api/connect') && method === 'POST') {
         const body = await readJson(request);
+        const isOpsOnly = url.pathname === '/api/connect-ops' || body.mode === 'ops';
         if (session && tasks.hasActive(session.instanceId) && !body.forceSwitch) {
           return json(response, 409, {
             error: '当前实例有正在运行的后台任务，切换将中止这些任务。',
@@ -179,9 +185,50 @@ export async function createManagerServer({
         let target = body.instanceId ? await store.findInstance(body.instanceId) : null;
         if (body.instanceId && !target) throw new Error('实例档案不存在。');
         const baseUrl = target?.baseUrl || body.baseUrl;
+        if (!baseUrl) throw new Error('请填写实例地址。');
+
+        if (isOpsOnly) {
+          const remote = new RemoteInstance(baseUrl, fetchImpl);
+          const saved = await store.saveInstance({
+            id: target?.id,
+            name: target?.name || body.name || new URL(baseUrl).host,
+            baseUrl,
+            username: body.username !== undefined ? body.username : (target?.username || ''),
+            allowEmptyUsername: true,
+            setupSecret: body.setupSecret || undefined,
+            cfProfileId: body.cfProfileId !== undefined ? body.cfProfileId : target?.cfProfileId,
+            workerName: body.workerName !== undefined ? body.workerName : target?.workerName,
+            d1DatabaseId: body.d1DatabaseId !== undefined ? body.d1DatabaseId : target?.d1DatabaseId,
+            r2Bucket: body.r2Bucket !== undefined ? body.r2Bucket : target?.r2Bucket,
+            r2Prefix: body.r2Prefix !== undefined ? body.r2Prefix : target?.r2Prefix,
+          });
+          await store.setLastInstanceId(saved.profile.id);
+          if (session) await retireSession(session, token);
+          const nextToken = randomBytes(32).toString('base64url');
+          const nextCsrf = randomBytes(24).toString('base64url');
+          sessions.set(nextToken, {
+            instanceId: saved.profile.id,
+            mode: 'ops',
+            remote,
+            csrf: nextCsrf,
+            localFolder: new LocalFolder(),
+          });
+          return json(response, 200, {
+            mode: 'ops',
+            loggedIn: false,
+            opsConnected: true,
+            account: null,
+            csrf: nextCsrf,
+            instance: saved.profile,
+            warning: saved.warning,
+          }, {
+            'Set-Cookie': `ft_manager=${nextToken}; HttpOnly; SameSite=Strict; Path=/`,
+          });
+        }
+
         const username = target?.username || body.username;
         const password = body.password || (target?.savedPassword ? await store.getInstanceSecret(target.id, 'password') : '');
-        if (!baseUrl || !username || !password) throw new Error('请填写实例地址、管理员账号和密码。');
+        if (!username || !password) throw new Error('请填写实例地址、管理员账号和密码。');
 
         const remote = new RemoteInstance(baseUrl, fetchImpl);
         const account = await remote.login(username, password);
@@ -191,6 +238,7 @@ export async function createManagerServer({
           baseUrl,
           username,
           password,
+          setupSecret: body.setupSecret || undefined,
           rememberPassword: body.rememberPassword !== false,
           cfProfileId: body.cfProfileId !== undefined ? body.cfProfileId : target?.cfProfileId,
         });
@@ -200,11 +248,15 @@ export async function createManagerServer({
         const nextCsrf = randomBytes(24).toString('base64url');
         sessions.set(nextToken, {
           instanceId: saved.profile.id,
+          mode: 'admin',
           remote,
           csrf: nextCsrf,
           localFolder: new LocalFolder(),
         });
         return json(response, 200, {
+          mode: 'admin',
+          loggedIn: true,
+          opsConnected: true,
           account,
           csrf: nextCsrf,
           instance: saved.profile,
@@ -222,15 +274,38 @@ export async function createManagerServer({
       }
 
       if (url.pathname.startsWith('/api/')) {
-        if (!session) return json(response, 401, { error: '请先连接一个 FlareTune 实例。' });
-
         if (url.pathname === '/api/tasks' && method === 'GET') {
-          return json(response, 200, { tasks: tasks.list(session.instanceId) });
+          const instanceId = session?.instanceId
+            || url.searchParams.get('instanceId')
+            || request.headers['x-flaretune-instance-id']
+            || '';
+          if (!instanceId) return json(response, 401, { error: '请先连接一个 FlareTune 实例。' });
+          return json(response, 200, { tasks: tasks.list(instanceId) });
         }
         const taskCancel = /^\/api\/tasks\/([0-9a-f-]{36})\/cancel$/u.exec(url.pathname);
         if (taskCancel && method === 'POST') {
+          if (!session && !url.searchParams.get('instanceId') && !request.headers['x-flaretune-instance-id']) {
+            return json(response, 401, { error: '请先连接一个 FlareTune 实例。' });
+          }
           tasks.cancel(taskCancel[1]);
           return json(response, 200, { ok: true });
+        }
+
+        // Decoupled Ops Channel: /api/ops/* works without L1 admin login (supports ops-only sessions or explicit instanceId)
+        if (url.pathname.startsWith('/api/ops/')) {
+          const handledOps = await handleOpsRoutes({
+            request, response, url, session, store, tasks, json, readJson, fetchImpl, backupsRoot, stagedBundles,
+          });
+          if (handledOps) return;
+          return json(response, 404, { error: '未知运维接口。' });
+        }
+
+        if (!session) return json(response, 401, { error: '请先连接一个 FlareTune 实例。' });
+        if (session.mode !== 'admin') {
+          return json(response, 401, {
+            error: '当前为运维直连模式，请先使用管理员账号登录以访问曲库功能。',
+            code: 'ADMIN_LOGIN_REQUIRED',
+          });
         }
 
         const handledCatalog = await handleCatalogRoutes({
@@ -242,11 +317,6 @@ export async function createManagerServer({
           request, response, url, session, store, tasks, fetchImpl, json, readJson,
         });
         if (handledLyrics) return;
-
-        const handledOps = await handleOpsRoutes({
-          request, response, url, session, store, tasks, json, readJson, fetchImpl, backupsRoot,
-        });
-        if (handledOps) return;
 
         return json(response, 404, { error: '未知接口。' });
       }
@@ -283,7 +353,8 @@ export async function createManagerServer({
         : error?.upstreamStatus === 403 ? 403
           : error?.upstreamStatus === 404 ? 404
             : error?.upstreamStatus === 409 ? 409
-              : error?.upstreamStatus === 422 ? 422 : 400;
+              : error?.upstreamStatus === 422 ? 422
+                : error?.upstreamStatus === 503 ? 503 : 400;
       return json(response, status, {
         error: error?.message || '操作失败。',
         ...(error?.code ? { code: error.code } : {}),

@@ -4,13 +4,55 @@
   "description": "Cross-platform local management companion for FlareTune instances (multi-source catalog, batch ingest, D1 backup/upgrade, Worker management).",
   "type": "module",
   "license": "MIT",
+  "homepage": "https://flaretune.arcinks.com/docs/manager/",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/arctan303/FlareTune-Manager.git"
+  },
+  "bugs": {
+    "url": "https://github.com/arctan303/FlareTune-Manager/issues"
+  },
+  "keywords": [
+    "flaretune",
+    "music",
+    "cloudflare-workers",
+    "d1",
+    "r2",
+    "catalog",
+    "cli"
+  ],
   "bin": {
     "flaretune-manager": "./cli.mjs"
+  },
+  "files": [
+    "ai.mjs",
+    "cli.mjs",
+    "cloudflare.mjs",
+    "core.mjs",
+    "localFolder.mjs",
+    "loudness.mjs",
+    "remote.mjs",
+    "routes-catalog.mjs",
+    "routes-lyrics.mjs",
+    "routes-ops.mjs",
+    "server.mjs",
+    "store.mjs",
+    "tasks.mjs",
+    "upgrade.mjs",
+    "web/",
+    "assets/",
+    "README.md",
+    "README.en.md",
+    "LICENSE"
+  ],
+  "publishConfig": {
+    "access": "public"
   },
   "scripts": {
     "start": "node cli.mjs start",
     "dev": "node cli.mjs start --no-open",
-    "test": "node --test *.test.mjs"
+    "test": "node --test *.test.mjs",
+    "pack:release": "node scripts/pack-release.mjs"
   },
   "engines": {
     "node": "^22.18.0 || >=24.11.0"

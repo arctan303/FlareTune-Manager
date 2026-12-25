@@ -3,7 +3,16 @@ import { createCatalogController } from './catalog.js';
 import { createOpsController } from './ops.js';
 import { createSettingsController } from './settings.js';
 
-let appState = { loggedIn: false, instances: [], cfProfiles: [], activeInstance: null, lastInstanceId: null, tasks: [] };
+let appState = {
+  loggedIn: false,
+  opsConnected: false,
+  connectionMode: 'disconnected',
+  instances: [],
+  cfProfiles: [],
+  activeInstance: null,
+  lastInstanceId: null,
+  tasks: [],
+};
 let currentView = 'catalog';
 let taskPollTimer = null;
 let autoConnectAttempted = false;
@@ -112,6 +121,12 @@ function togglePopover() {
       </button>
     `).join('')}
     <div class="popover-sep"></div>
+    ${!appState.loggedIn && appState.opsConnected ? `
+      <button type="button" class="popover-item" id="pop-admin-login">
+        <span>登录管理员解锁曲库</span>
+        <span class="track-sub">L1</span>
+      </button>
+    ` : ''}
     <button type="button" class="popover-item" id="pop-toggle-theme">
       <span>外观主题</span>
       <span class="track-sub">${isDark ? '深色 → 浅色' : '浅色 → 深色'}</span>
@@ -126,6 +141,10 @@ function togglePopover() {
     closePopover();
     if (id !== activeInstance?.id) await switchInstance(id);
   }));
+  document.getElementById('pop-admin-login')?.addEventListener('click', () => {
+    closePopover();
+    openQuickAdminLogin();
+  });
   document.getElementById('pop-toggle-theme')?.addEventListener('click', () => {
     toggleTheme();
     closePopover();
@@ -160,8 +179,81 @@ async function switchInstance(instanceId, forceSwitch = false) {
     if (err.code === 'ACTIVE_TASKS' && confirm(`${err.message}\n是否强制中止任务并切换？`)) {
       return switchInstance(instanceId, true);
     }
+    if (err.code === 'UPGRADE_REQUIRED' || err.status === 503) {
+      if (confirm(`${err.message}\n是否直接进入「运维直连模式」执行一键升级、备份或回滚？`)) {
+        return connectOps({ instanceId, forceSwitch: true });
+      }
+    }
     toast(err.message, 'error');
   }
+}
+
+async function connectOps(payload, targetView = 'worker') {
+  try {
+    const res = await api('/api/connect-ops', { method: 'POST', body: payload });
+    setCsrf(res.csrf);
+    catalogCtrl.reset();
+    opsCtrl.reset();
+    settingsCtrl.reset();
+    prevRunningTaskIds.clear();
+    toast(`已以运维直连模式连接「${res.instance.name}」`);
+    await refreshState();
+    await navigate(targetView);
+    return true;
+  } catch (err) {
+    if (err.code === 'ACTIVE_TASKS' && confirm(`${err.message}\n是否强制中止任务并切换？`)) {
+      return connectOps({ ...payload, forceSwitch: true }, targetView);
+    }
+    toast(err.message, 'error');
+    return false;
+  }
+}
+
+function openQuickAdminLogin() {
+  const inst = appState.activeInstance;
+  if (!inst) return;
+  openDialog(`管理员登录：${inst.name}`, `
+    <form id="quick-admin-login-form" class="form-stack">
+      <div class="readonly-box">实例地址：<code>${esc(inst.baseUrl)}</code></div>
+      <label class="field"><span>管理员账号</span><input name="username" value="${esc(inst.username || '')}" required /></label>
+      <label class="field"><span>管理员密码（${inst.savedPassword ? '已保存，留空使用已存密码' : '必填'}）</span><input name="password" type="password" ${inst.savedPassword ? '' : 'required'} /></label>
+      <label class="check-row"><input type="checkbox" name="rememberPassword" checked /><span>保存密码至本机系统凭据库</span></label>
+      <div id="quick-login-error" class="form-error hidden"></div>
+      <div class="form-actions">
+        <button type="button" id="quick-login-cancel" class="btn">取消</button>
+        <button type="submit" class="btn btn-primary">登录管理员</button>
+      </div>
+    </form>
+  `);
+  document.getElementById('quick-login-cancel')?.addEventListener('click', closeDialog);
+  document.getElementById('quick-admin-login-form')?.addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const errEl = document.getElementById('quick-login-error');
+    errEl?.classList.add('hidden');
+    const fd = new FormData(e.currentTarget);
+    try {
+      const res = await api('/api/connect', {
+        method: 'POST',
+        body: {
+          instanceId: inst.id,
+          username: String(fd.get('username') || '').trim(),
+          password: String(fd.get('password') || '') || undefined,
+          rememberPassword: fd.get('rememberPassword') === 'on',
+          forceSwitch: true,
+        },
+      });
+      setCsrf(res.csrf);
+      closeDialog();
+      toast(`已登录管理员账号，完整曲库功能已解锁。`);
+      await refreshState();
+      await navigate(currentView);
+    } catch (err) {
+      if (errEl) {
+        errEl.textContent = err.message;
+        errEl.classList.remove('hidden');
+      }
+    }
+  });
 }
 
 const appContext = {
@@ -172,6 +264,8 @@ const appContext = {
   refreshState,
   refreshTasks,
   switchInstance,
+  connectOps,
+  openQuickAdminLogin,
   toggleTheme,
   openSettings,
   navigate,
@@ -259,6 +353,31 @@ async function navigate(view, sub = '') {
   closePopover();
   syncSidebarActive(view);
   appContext.setHash(sub ? `${view}/${sub}` : view);
+  if (!appState.loggedIn && appState.opsConnected && (view === 'catalog' || view === 'ingest')) {
+    const main = document.getElementById('main-content');
+    main.innerHTML = `
+      <div class="page-header"><h1>${view === 'ingest' ? '批量入库' : '曲库管理'}</h1></div>
+      <div class="section-card">
+        <div class="section-card-head">
+          <h2>当前为运维直连模式（未登录 L1 管理员）</h2>
+          <span class="source-pill warn">运维直连</span>
+        </div>
+        <p class="track-sub" style="margin:0 0 14px">
+          运维直连模式可在站点 <code>503</code> / <code>upgrade_required</code> / <code>setup_required</code> / <code>recovery_required</code> 时直接完成备份、一键升级、回滚与存储巡检。
+          如需管理歌曲、歌手、专辑与批量入库，请在站点就绪后登录管理员账号。
+        </p>
+        <div class="row-actions" style="gap:8px;flex-wrap:wrap">
+          <button type="button" id="ops-mode-go-upgrade" class="btn btn-primary">前往一键升级向导 →</button>
+          <button type="button" id="ops-mode-admin-login" class="btn">登录管理员解锁曲库</button>
+          <button type="button" id="ops-mode-go-settings" class="btn">配置三层凭据</button>
+        </div>
+      </div>
+    `;
+    document.getElementById('ops-mode-go-upgrade')?.addEventListener('click', () => navigate('worker'));
+    document.getElementById('ops-mode-admin-login')?.addEventListener('click', openQuickAdminLogin);
+    document.getElementById('ops-mode-go-settings')?.addEventListener('click', () => openSettings('current'));
+    return;
+  }
   try {
     if (view === 'catalog') await catalogCtrl.showCatalog(sub);
     else if (view === 'ingest') catalogCtrl.showIngest();
@@ -331,7 +450,7 @@ function updateTaskDock(tasks) {
 }
 
 async function refreshTasks() {
-  if (!appState.loggedIn) return;
+  if (!appState.loggedIn && !appState.opsConnected) return;
   try {
     const res = await api('/api/tasks');
     const list = res.tasks || [];
@@ -342,12 +461,15 @@ async function refreshTasks() {
     appState.tasks = list;
     updateTaskDock(list);
     if (currentView === 'tasks') settingsCtrl.syncTasks(list);
+    if (currentView === 'worker') opsCtrl.syncUpgradeTask?.(list);
 
     for (const task of justFinished) {
       if (task.status === 'completed') {
         toast(`后台任务已完成：${task.title}`);
-        if (currentView === 'db' && ['d1-backup', 'd1-migrate', 'backup', 'db-migrate'].includes(task.kind)) {
+        if (currentView === 'db' && ['d1-backup', 'd1-migrate', 'backup', 'db-migrate', 'site-upgrade'].includes(task.kind)) {
           opsCtrl.showDbMaintenance({ silent: true }).catch(() => {});
+        } else if (currentView === 'worker' && ['site-upgrade', 'migrate-artist-photos'].includes(task.kind)) {
+          opsCtrl.showWorkerUpgrade({ forceReload: true }).catch(() => {});
         } else if (currentView === 'catalog' && ['loudness-backfill', 'loudness', 'reconcile', 'ingest', 'lyrics-scrape'].includes(task.kind)) {
           catalogCtrl.refreshActiveView().catch(() => {});
         } else if (currentView === 'audit' && task.kind === 'recover-covers') {
@@ -355,24 +477,52 @@ async function refreshTasks() {
         }
       } else if (task.status === 'failed') {
         toast(`后台任务失败：${task.title}`, 'error');
+        if (currentView === 'worker' && ['site-upgrade', 'migrate-artist-photos'].includes(task.kind)) {
+          opsCtrl.syncUpgradeTask?.(list);
+        }
       }
     }
   } catch { /* ignore polling error */ }
 }
+
+document.getElementById('gate-ops-btn')?.addEventListener('click', async () => {
+  const form = document.getElementById('gate-connect-form');
+  const errBox = document.getElementById('gate-error');
+  errBox.classList.add('hidden');
+  const fd = new FormData(form);
+  const name = String(fd.get('name') || '').trim();
+  const baseUrl = String(fd.get('baseUrl') || '').trim();
+  const username = String(fd.get('username') || '').trim();
+  if (!name || !baseUrl) {
+    errBox.textContent = '运维直连模式至少需要填写「站点备注名」和「站点网址」。';
+    errBox.classList.remove('hidden');
+    return;
+  }
+  await connectOps({ name, baseUrl, username }, 'worker');
+});
 
 document.getElementById('gate-connect-form')?.addEventListener('submit', async (e) => {
   e.preventDefault();
   const errBox = document.getElementById('gate-error');
   errBox.classList.add('hidden');
   const fd = new FormData(e.currentTarget);
+  const name = String(fd.get('name') || '').trim();
+  const baseUrl = String(fd.get('baseUrl') || '').trim();
+  const username = String(fd.get('username') || '').trim();
+  const password = String(fd.get('password') || '');
+  if (!username || !password) {
+    errBox.textContent = '管理员登录需要填写用户名和密码；若站点当前不可登录，请点击左侧「仅运维 / 升级直连」。';
+    errBox.classList.remove('hidden');
+    return;
+  }
   try {
     const res = await api('/api/connect', {
       method: 'POST',
       body: {
-        name: fd.get('name'),
-        baseUrl: fd.get('baseUrl'),
-        username: fd.get('username'),
-        password: fd.get('password'),
+        name,
+        baseUrl,
+        username,
+        password,
         rememberPassword: fd.get('rememberPassword') === 'on',
       },
     });
@@ -381,8 +531,16 @@ document.getElementById('gate-connect-form')?.addEventListener('submit', async (
     await refreshState();
     await navigate('catalog');
   } catch (err) {
-    errBox.textContent = err.message;
+    errBox.innerHTML = `
+      <div>${esc(err.message)}</div>
+      <div style="margin-top:8px">
+        <button type="button" id="gate-err-ops-fallback" class="btn btn-sm">进入运维直连模式（执行升级 / 备份 / 回滚）</button>
+      </div>
+    `;
     errBox.classList.remove('hidden');
+    document.getElementById('gate-err-ops-fallback')?.addEventListener('click', () => {
+      connectOps({ name, baseUrl, username }, 'worker');
+    });
   }
 });
 
@@ -406,22 +564,37 @@ async function refreshState() {
 
   const gate = document.getElementById('connect-gate');
   const shell = document.getElementById('shell');
-  if (!data.loggedIn) {
+  const isConnected = Boolean(data.loggedIn || data.opsConnected);
+  if (!isConnected) {
     gate.classList.remove('hidden');
     shell.classList.add('hidden');
     clearInterval(taskPollTimer);
     taskPollTimer = null;
+    const cfMap = new Map((data.cfProfiles || []).map((c) => [c.id, c]));
     const container = document.getElementById('gate-profiles');
-    container.innerHTML = data.instances?.length ? data.instances.map((inst) => `
-      <button type="button" class="gate-profile-card" data-inst-id="${esc(inst.id)}">
-        <div>
-          <div style="font-weight:600">${esc(inst.name)}</div>
-          <div class="track-sub">${esc(inst.baseUrl)} · ${esc(inst.username)}</div>
+    container.innerHTML = data.instances?.length ? data.instances.map((inst) => {
+      const cf = inst.cfProfileId ? cfMap.get(inst.cfProfileId) : null;
+      return `
+      <div class="gate-profile-card" style="cursor:default">
+        <div style="min-width:0;flex:1">
+          <div style="font-weight:600;display:flex;align-items:center;gap:6px">
+            <span>${esc(inst.name)}</span>
+            <span class="tier-dots">
+              <span class="tier-dot ${inst.savedPassword ? 'on' : ''}" title="${inst.savedPassword ? 'L1 密码已保存' : 'L1 未保存密码'}"></span>
+              <span class="tier-dot ${inst.savedSetupSecret ? 'on' : ''}" title="${inst.savedSetupSecret ? 'L2 SETUP_SECRET 已保存' : 'L2 未保存 SETUP_SECRET'}"></span>
+              <span class="tier-dot ${cf?.savedApiToken ? 'on' : ''}" title="${cf?.savedApiToken ? 'L3 Cloudflare API 已就绪' : 'L3 未配置 Cloudflare'}"></span>
+            </span>
+          </div>
+          <div class="track-sub">${esc(inst.baseUrl)}${inst.username ? ` · ${esc(inst.username)}` : ''}</div>
         </div>
-        <span class="source-pill">${inst.savedPassword ? '一键连接' : '需输入密码'}</span>
-      </button>
-    `).join('') : '';
-    container.querySelectorAll('[data-inst-id]').forEach((btn) => btn.addEventListener('click', () => switchInstance(btn.dataset.instId)));
+        <div class="row-actions" style="gap:6px">
+          <button type="button" class="btn btn-sm gate-ops-inst" data-inst-id="${esc(inst.id)}" title="免登录进入升级/备份/回滚面板">运维直连</button>
+          <button type="button" class="btn btn-primary btn-sm gate-login-inst" data-inst-id="${esc(inst.id)}">${inst.savedPassword ? '一键登录' : '登录'}</button>
+        </div>
+      </div>`;
+    }).join('') : '';
+    container.querySelectorAll('.gate-login-inst').forEach((btn) => btn.addEventListener('click', () => switchInstance(btn.dataset.instId)));
+    container.querySelectorAll('.gate-ops-inst').forEach((btn) => btn.addEventListener('click', () => connectOps({ instanceId: btn.dataset.instId }, 'worker')));
     return;
   }
 
@@ -431,10 +604,11 @@ async function refreshState() {
   const cf = data.cfProfiles.find((c) => c.id === inst?.cfProfileId);
   document.getElementById('active-instance-initial').textContent = (inst?.name || 'F').slice(0, 1).toUpperCase();
   document.getElementById('active-instance-name').textContent = inst?.name || '已连接实例';
-  document.getElementById('active-instance-host').textContent = inst?.baseUrl?.replace(/^https?:\/\//u, '') || '';
+  document.getElementById('active-instance-host').textContent = `${!data.loggedIn ? '[运维] ' : ''}${inst?.baseUrl?.replace(/^https?:\/\//u, '') || ''}`;
   document.getElementById('active-instance-dots').innerHTML = `
-    <span class="tier-dot on" title="管理员已连接"></span>
-    <span class="tier-dot ${cf?.savedApiToken ? 'on' : ''}" title="${cf?.savedApiToken ? 'Cloudflare 原生已就绪' : '未配置 Cloudflare 凭据'}"></span>
+    <span class="tier-dot ${data.loggedIn ? 'on' : ''}" title="${data.loggedIn ? 'L1 管理员已登录' : 'L1 未登录（当前为运维直连模式）'}"></span>
+    <span class="tier-dot ${inst?.savedSetupSecret ? 'on' : ''}" title="${inst?.savedSetupSecret ? 'L2 SETUP_SECRET 已配置' : 'L2 未配置 SETUP_SECRET'}"></span>
+    <span class="tier-dot ${cf?.savedApiToken ? 'on' : ''}" title="${cf?.savedApiToken ? 'L3 Cloudflare API 已就绪' : 'L3 未配置 Cloudflare 凭据'}"></span>
   `;
   if (!taskPollTimer) {
     taskPollTimer = setInterval(refreshTasks, 2500);
@@ -443,7 +617,7 @@ async function refreshState() {
 }
 
 async function tryAutoConnect() {
-  if (appState.loggedIn || autoConnectAttempted || skipAutoConnect) return false;
+  if (appState.loggedIn || appState.opsConnected || autoConnectAttempted || skipAutoConnect) return false;
   autoConnectAttempted = true;
   const instances = appState.instances || [];
   let target = appState.lastInstanceId
@@ -469,8 +643,16 @@ async function tryAutoConnect() {
     return true;
   } catch (err) {
     if (errBox) {
-      errBox.textContent = `自动连接「${target.name}」失败：${err.message}`;
+      errBox.innerHTML = `
+        <div>自动连接「${esc(target.name)}」失败：${esc(err.message)}</div>
+        <div style="margin-top:8px">
+          <button type="button" id="gate-auto-ops-fallback" class="btn btn-sm">以运维直连模式进入「${esc(target.name)}」</button>
+        </div>
+      `;
       errBox.classList.remove('hidden');
+      document.getElementById('gate-auto-ops-fallback')?.addEventListener('click', () => {
+        connectOps({ instanceId: target.id }, 'worker');
+      });
     }
     await refreshState();
     return false;
@@ -478,9 +660,10 @@ async function tryAutoConnect() {
 }
 
 refreshState().then(async () => {
-  if (appState.loggedIn) {
+  if (appState.loggedIn || appState.opsConnected) {
     const route = parseHashRoute();
-    navigate(route.view, route.sub);
+    const targetView = (!appState.loggedIn && (route.view === 'catalog' || route.view === 'ingest')) ? 'worker' : route.view;
+    navigate(targetView, route.sub);
   } else {
     await tryAutoConnect();
   }

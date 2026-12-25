@@ -98,6 +98,7 @@ export class TaskQueue {
       .catch((error) => {
         task.status = abort.signal.aborted ? 'cancelled' : 'failed';
         task.error = error?.message || '任务执行失败。';
+        if (error?.upgradeContext) task.result = error.upgradeContext;
         ctx.log(`错误：${task.error}`);
         task.finishedAt = new Date().toISOString();
       });

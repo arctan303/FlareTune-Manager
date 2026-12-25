@@ -101,7 +101,7 @@ export function mountSingleEntityPicker(container, {
         </button>
       `;
     }).join('');
-    const createBtn = allowCreate && isLocalSource(source) && trimmed
+    const createBtn = allowCreate && (isLocalSource(source) || source === 'all') && trimmed
       ? `<button type="button" class="picker-option picker-create" data-create="${esc(trimmed)}">+ ${createLabel}「${esc(trimmed)}」</button>`
       : '';
     dd.innerHTML = rows + createBtn || '<div class="muted" style="padding:8px 10px;font-size:12px;">未找到匹配项</div>';
@@ -170,9 +170,9 @@ export function mountSingleEntityPicker(container, {
 }
 
 /**
- * Reusable ordered multi-artist picker (local tracks) with reorder, remove, search & inline create.
+ * Reusable ordered multi-artist picker (local & external tracks) with reorder, remove, search & inline create.
  */
-export function mountMultiArtistPicker(container, { initialArtists = [], onChange }) {
+export function mountMultiArtistPicker(container, { initialArtists = [], source = 'local', onChange }) {
   let list = initialArtists.filter((a) => a && a.id).map((a) => ({ id: a.id, name: a.name || a.displayName || a.id }));
   let query = '';
   let results = [];
@@ -182,7 +182,7 @@ export function mountMultiArtistPicker(container, { initialArtists = [], onChang
   const emit = () => onChange([...list]);
 
   async function search(q) {
-    const params = new URLSearchParams({ source: 'local', q, limit: '15', offset: '0' });
+    const params = new URLSearchParams({ source, q, limit: '15', offset: '0' });
     const data = await api(`/api/catalog/artists?${params.toString()}`);
     results = (data.artists || []).filter((a) => !list.some((x) => x.id === a.id));
     renderDropdown();
@@ -196,10 +196,11 @@ export function mountMultiArtistPicker(container, { initialArtists = [], onChang
     const trimmed = query.trim();
     const rows = results.map((item) => {
       const label = item.displayName || item.name || item.id;
+      const srcLabel = sourceShortLabel(item.source);
       return `
         <button type="button" class="picker-option" data-id="${esc(item.id)}" data-name="${esc(label)}">
           <span>${esc(label)}</span>
-          <span class="muted" style="font-size:11px;">本地${item.defaultForName ? ' · 同名默认' : ''}</span>
+          <span class="muted" style="font-size:11px;">${esc(srcLabel)}${item.defaultForName ? ' · 同名默认' : ''}</span>
         </button>
       `;
     }).join('');

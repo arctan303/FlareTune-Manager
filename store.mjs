@@ -121,12 +121,12 @@ export class ManagerStore {
   }
 
   async getInstanceSecret(instanceId, field) {
-    if (field !== 'password') throw new Error(`不支持的实例密钥类型：${field}`);
+    if (!['password', 'setupSecret'].includes(field)) throw new Error(`不支持的实例密钥类型：${field}`);
     return this.vault.get({ service: VAULT_SERVICE, name: vaultKey('inst', instanceId, field) });
   }
 
   async setInstanceSecret(idOrName, field, value) {
-    if (field !== 'password') throw new Error(`不支持的实例密钥类型：${field}`);
+    if (!['password', 'setupSecret'].includes(field)) throw new Error(`不支持的实例密钥类型：${field}`);
     const secret = String(value || '');
     if (!secret) throw new Error('密钥内容不能为空。');
     const data = await this.load();
@@ -134,20 +134,22 @@ export class ManagerStore {
       || data.instances.find((item) => item.name.toLowerCase() === String(idOrName || '').trim().toLowerCase());
     if (!target) throw new Error(`未找到实例档案：${idOrName}`);
     await this.vault.set({ service: VAULT_SERVICE, name: vaultKey('inst', target.id, field), value: secret });
-    target.savedPassword = true;
+    if (field === 'password') target.savedPassword = true;
+    if (field === 'setupSecret') target.savedSetupSecret = true;
     target.updatedAt = new Date().toISOString();
     await this.persist(data);
     return target;
   }
 
   async clearInstanceSecret(idOrName, field) {
-    if (field !== 'password') throw new Error(`不支持的实例密钥类型：${field}`);
+    if (!['password', 'setupSecret'].includes(field)) throw new Error(`不支持的实例密钥类型：${field}`);
     const data = await this.load();
     const target = data.instances.find((item) => item.id === idOrName)
       || data.instances.find((item) => item.name.toLowerCase() === String(idOrName || '').trim().toLowerCase());
     if (!target) throw new Error(`未找到实例档案：${idOrName}`);
     await this.vault.delete({ service: VAULT_SERVICE, name: vaultKey('inst', target.id, field) }).catch(() => {});
-    target.savedPassword = false;
+    if (field === 'password') target.savedPassword = false;
+    if (field === 'setupSecret') target.savedSetupSecret = false;
     target.updatedAt = new Date().toISOString();
     await this.persist(data);
     return target;
@@ -160,7 +162,10 @@ export class ManagerStore {
     const name = String(input.name ?? existing?.name ?? '').trim().slice(0, 60);
     const username = String(input.username ?? existing?.username ?? '').trim().slice(0, 100);
     const baseUrl = targetUrl(input.baseUrl ?? existing?.baseUrl ?? '');
-    if (!name || !username) throw new Error('请填写实例名称和管理员用户名。');
+    if (!name) throw new Error('请填写实例名称。');
+    if (!username && !input.allowEmptyUsername && !existing?.id) {
+      throw new Error('请填写实例名称和管理员用户名。');
+    }
     const duplicateName = data.instances.find((item) => item.id !== existing?.id && item.name.toLowerCase() === name.toLowerCase());
     if (duplicateName) throw new Error(`实例名称“${name}”已存在，请换一个名称。`);
 
@@ -176,6 +181,7 @@ export class ManagerStore {
       baseUrl,
       username,
       savedPassword: existing?.savedPassword || false,
+      savedSetupSecret: existing?.savedSetupSecret || false,
       cfProfileId,
       workerName: String(input.workerName ?? existing?.workerName ?? '').trim().slice(0, 120),
       d1DatabaseId: String(input.d1DatabaseId ?? existing?.d1DatabaseId ?? '').trim().slice(0, 80),
@@ -195,6 +201,18 @@ export class ManagerStore {
     } else if (input.rememberPassword === false && existing?.savedPassword) {
       await this.vault.delete({ service: VAULT_SERVICE, name: vaultKey('inst', id, 'password') }).catch(() => {});
       profile.savedPassword = false;
+    }
+
+    if (input.clearSetupSecret) {
+      await this.vault.delete({ service: VAULT_SERVICE, name: vaultKey('inst', id, 'setupSecret') }).catch(() => {});
+      profile.savedSetupSecret = false;
+    } else if (input.setupSecret) {
+      try {
+        await this.vault.set({ service: VAULT_SERVICE, name: vaultKey('inst', id, 'setupSecret'), value: String(input.setupSecret).trim() });
+        profile.savedSetupSecret = true;
+      } catch {
+        warnings.push('系统凭据库不可用，SETUP_SECRET 未持久保存。');
+      }
     }
 
     data.instances = data.instances.filter((item) => item.id !== id);

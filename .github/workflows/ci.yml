@@ -1,0 +1,42 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            node: '22'
+          - os: ubuntu-latest
+            node: '24'
+          - os: windows-latest
+            node: '22'
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ matrix.node }}
+          cache: npm
+      - run: npm ci
+      - run: npm test
+      - name: Verify npm package whitelist
+        run: |
+          node -e "
+            const { execSync } = require('node:child_process');
+            const out = execSync('npm pack --dry-run --json', { encoding: 'utf8' });
+            const pkg = JSON.parse(out)[0];
+            const bad = pkg.files.filter(f => /\.test\.mjs$/i.test(f.path) || /^(scripts|output|\.github)\//i.test(f.path));
+            if (bad.length) {
+              console.error('Unexpected files in npm pack:', bad);
+              process.exit(1);
+            }
+            console.log('npm pack whitelist verified:', pkg.files.length, 'files');
+          "
