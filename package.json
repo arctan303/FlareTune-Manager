@@ -7,7 +7,7 @@
   "homepage": "https://flaretune.arcinks.com/docs/manager/",
   "repository": {
     "type": "git",
-    "url": "https://github.com/arctan303/FlareTune-Manager.git"
+    "url": "git+https://github.com/arctan303/FlareTune-Manager.git"
   },
   "bugs": {
     "url": "https://github.com/arctan303/FlareTune-Manager/issues"
@@ -22,7 +22,7 @@
     "cli"
   ],
   "bin": {
-    "flaretune-manager": "./cli.mjs"
+    "flaretune-manager": "cli.mjs"
   },
   "files": [
     "ai.mjs",
