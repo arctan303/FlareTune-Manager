@@ -1,6 +1,6 @@
 {
   "name": "flaretune-manager",
-  "version": "1.1.0",
+  "version": "1.1.1",
   "description": "Cross-platform local management companion for FlareTune instances (multi-source catalog, batch ingest, D1 backup/upgrade, Worker management).",
   "type": "module",
   "license": "MIT",
@@ -29,6 +29,7 @@
     "cli.mjs",
     "cloudflare.mjs",
     "core.mjs",
+    "i18n.mjs",
     "localFolder.mjs",
     "loudness.mjs",
     "remote.mjs",
@@ -38,6 +39,7 @@
     "server.mjs",
     "store.mjs",
     "tasks.mjs",
+    "updater.mjs",
     "upgrade.mjs",
     "web/",
     "assets/",

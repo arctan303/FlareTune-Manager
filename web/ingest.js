@@ -1,7 +1,9 @@
 import {
-  LANG_OPTIONS, api, coverThumbHtml, esc, formatBytes, langLabel, toast,
+  api, coverThumbHtml, esc, formatBytes, getLangOptions, langLabel, skeletonTableHtml, toast,
 } from './api.js';
+import { L } from './i18n.js';
 import { openAiLanguageTaggerDialog } from './ai-tagger.js';
+import { createTableColumns } from './table-columns.js';
 
 const RECENT_DIRS_KEY = 'ft_manager_recent_dirs';
 
@@ -20,36 +22,100 @@ function pushRecentDir(dir) {
 }
 
 function langSelectHtml(name, selected = '', includeKeep = false) {
-  const opts = includeKeep ? [['__keep__', '保持原值'], ...LANG_OPTIONS] : LANG_OPTIONS;
+  const baseOpts = getLangOptions();
+  const opts = includeKeep ? [['__keep__', L('保持原值', 'Keep current')], ...baseOpts] : baseOpts;
   return `<select name="${name}">${opts.map(([v, l]) => `<option value="${esc(v)}"${v === selected ? ' selected' : ''}>${esc(l)}</option>`).join('')}</select>`;
 }
 
 export function createIngestView(app, state, ensureFfmpeg) {
+  const ingestCols = createTableColumns('ingest', [
+    {
+      id: 'track',
+      label: () => L('曲目（点击封面试听）', 'Track (click cover to preview)'),
+      width: 280,
+      minWidth: 160,
+      locked: true,
+      render: (f) => `
+        <div class="track-cell">
+          ${coverThumbHtml({
+            src: f.hasCover ? `/api/local/file/${encodeURIComponent(f.id)}/cover` : '',
+            id: f.id,
+            attr: 'data-local-dbl',
+          })}
+          <div class="track-cell-text">
+            <div class="track-title" title="${esc(f.title)}">${esc(f.title)}</div>
+            <div class="track-sub" title="${esc(`${f.artist || L('未知歌手', 'Unknown Artist')} · ${f.path}`)}">${esc(f.artist || L('未知歌手', 'Unknown Artist'))} · ${esc(f.path)}</div>
+          </div>
+        </div>`,
+    },
+    {
+      id: 'language',
+      label: () => L('语种', 'Language'),
+      width: 76,
+      minWidth: 56,
+      cellClass: 'nowrap-cell',
+      render: (f) => esc(langLabel(f.language)),
+    },
+    {
+      id: 'duplicates',
+      label: () => L('查重', 'Duplicates'),
+      width: 104,
+      minWidth: 72,
+      cellClass: 'nowrap-cell',
+      render: (f) => (f.duplicates?.length
+        ? `<span class="source-pill warn" title="${esc(f.duplicates.map((d) => `${d.title} - ${d.artist}`).join('\n'))}">${L(`疑似重复 (${f.duplicates.length})`, `Possible Dup (${f.duplicates.length})`)}</span>`
+        : '<span class="track-sub">—</span>'),
+    },
+    {
+      id: 'album',
+      label: () => L('专辑', 'Album'),
+      width: 150,
+      minWidth: 80,
+      render: (f) => `<span title="${esc(f.album || '')}">${esc(f.album || '—')}</span>`,
+    },
+    {
+      id: 'loudness',
+      label: () => L('响度', 'Loudness'),
+      width: 82,
+      minWidth: 64,
+      align: 'right',
+      render: (f) => (Number.isFinite(f.trackGainDb) ? `${Number(f.trackGainDb).toFixed(1)} dB` : '—'),
+    },
+    {
+      id: 'size',
+      label: () => L('大小', 'Size'),
+      width: 82,
+      minWidth: 64,
+      align: 'right',
+      render: (f) => formatBytes(f.size),
+    },
+  ]);
+
   function openIngestEditDialog(file) {
-    app.openDialog('入库前编辑元数据', `
+    app.openDialog(L('入库前编辑元数据', 'Edit Metadata Before Ingest'), `
       <form id="ingest-edit-form" class="form-stack">
-        <div class="track-sub">文件：<code>${esc(file.path)}</code></div>
-        <label class="field"><span>歌名</span><input name="title" value="${esc(file.title || '')}" required /></label>
+        <div class="track-sub">${L('文件：', 'File: ')}<code>${esc(file.path)}</code></div>
+        <label class="field"><span>${L('歌名', 'Title')}</span><input name="title" value="${esc(file.title || '')}" required /></label>
         <div class="form-row-2">
-          <label class="field"><span>歌手</span><input name="artist" value="${esc(file.artist || '')}" /></label>
-          <label class="field"><span>专辑</span><input name="album" value="${esc(file.album || '')}" /></label>
+          <label class="field"><span>${L('歌手', 'Artist')}</span><input name="artist" value="${esc(file.artist || '')}" /></label>
+          <label class="field"><span>${L('专辑', 'Album')}</span><input name="album" value="${esc(file.album || '')}" /></label>
         </div>
         <div class="form-row-2">
-          <label class="field"><span>语种</span>${langSelectHtml('language', file.language || '')}</label>
-          <label class="field"><span>年份</span><input name="year" type="number" value="${esc(file.year ?? '')}" /></label>
+          <label class="field"><span>${L('语种', 'Language')}</span>${langSelectHtml('language', file.language || '')}</label>
+          <label class="field"><span>${L('年份', 'Year')}</span><input name="year" type="number" value="${esc(file.year ?? '')}" /></label>
         </div>
         <div class="form-row-2">
-          <label class="field"><span>轨号</span><input name="trackNumber" type="number" min="1" value="${esc(file.trackNumber ?? '')}" /></label>
-          <label class="field"><span>碟号</span><input name="discNumber" type="number" min="1" value="${esc(file.discNumber ?? '')}" /></label>
+          <label class="field"><span>${L('轨号', 'Track #')}</span><input name="trackNumber" type="number" min="1" value="${esc(file.trackNumber ?? '')}" /></label>
+          <label class="field"><span>${L('碟号', 'Disc #')}</span><input name="discNumber" type="number" min="1" value="${esc(file.discNumber ?? '')}" /></label>
         </div>
         ${file.hasCover ? `
           <label class="check-row">
             <input type="checkbox" name="includeCover" ${file.includeCover !== false ? 'checked' : ''} />
-            <span>同时上传内嵌封面</span>
+            <span>${L('同时上传内嵌封面', 'Upload embedded cover')}</span>
           </label>` : ''}
         <div class="form-actions">
-          <button type="button" id="ing-edit-cancel" class="btn">取消</button>
-          <button type="submit" class="btn btn-primary">确定</button>
+          <button type="button" id="ing-edit-cancel" class="btn">${L('取消', 'Cancel')}</button>
+          <button type="submit" class="btn btn-primary">${L('确定', 'Confirm')}</button>
         </div>
       </form>
     `);
@@ -73,20 +139,20 @@ export function createIngestView(app, state, ensureFfmpeg) {
   function openIngestBatchMetaDialog() {
     const chosen = state.scannedFiles.filter((f) => state.selectedLocalIds.has(f.id));
     if (!chosen.length) return;
-    app.openDialog(`批量修改待入库标签（已选 ${chosen.length} 首）`, `
+    app.openDialog(L(`批量修改待入库标签（已选 ${chosen.length} 首）`, `Batch Edit Tags (${chosen.length} selected)`), `
       <form id="ing-batch-meta-form" class="form-stack">
-        <div class="track-sub">以下字段留空则保持各文件原值不变。</div>
+        <div class="track-sub">${L('以下字段留空则保持各文件原值不变。', 'Leave fields blank to keep each file\'s current value.')}</div>
         <div class="form-row-2">
-          <label class="field"><span>统一歌手</span><input name="artist" placeholder="留空不改" /></label>
-          <label class="field"><span>统一专辑</span><input name="album" placeholder="留空不改" /></label>
+          <label class="field"><span>${L('统一歌手', 'Artist')}</span><input name="artist" placeholder="${esc(L('留空不改', 'Leave blank to keep'))}" /></label>
+          <label class="field"><span>${L('统一专辑', 'Album')}</span><input name="album" placeholder="${esc(L('留空不改', 'Leave blank to keep'))}" /></label>
         </div>
         <div class="form-row-2">
-          <label class="field"><span>统一语种</span>${langSelectHtml('language', '__keep__', true)}</label>
-          <label class="field"><span>统一年份</span><input name="year" type="number" placeholder="留空不改" /></label>
+          <label class="field"><span>${L('统一语种', 'Language')}</span>${langSelectHtml('language', '__keep__', true)}</label>
+          <label class="field"><span>${L('统一年份', 'Year')}</span><input name="year" type="number" placeholder="${esc(L('留空不改', 'Leave blank to keep'))}" /></label>
         </div>
         <div class="form-actions">
-          <button type="button" id="ing-bm-cancel" class="btn">取消</button>
-          <button type="submit" class="btn btn-primary">应用到所选文件</button>
+          <button type="button" id="ing-bm-cancel" class="btn">${L('取消', 'Cancel')}</button>
+          <button type="submit" class="btn btn-primary">${L('应用到所选文件', 'Apply to Selected')}</button>
         </div>
       </form>
     `);
@@ -104,7 +170,7 @@ export function createIngestView(app, state, ensureFfmpeg) {
         if (lang !== '__keep__') f.language = lang;
         if (yearRaw) f.year = Number(yearRaw);
       }
-      toast(`已批量更新 ${chosen.length} 首待入库曲目信息。`);
+      toast(L(`已批量更新 ${chosen.length} 首待入库曲目信息。`, `Updated metadata for ${chosen.length} queued tracks.`));
       app.closeDialog();
       renderIngestBody();
     });
@@ -112,39 +178,39 @@ export function createIngestView(app, state, ensureFfmpeg) {
 
   function openFolderMappingDialog() {
     const prefs = app.getState().ingestPrefs || { folderLangEnabled: false, folderLangMap: {} };
-    const langChoices = LANG_OPTIONS.filter(([v]) => Boolean(v));
+    const langChoices = getLangOptions().filter(([v]) => Boolean(v));
     const rows = Object.entries(prefs.folderLangMap || {}).map(([folder, lang]) => ({
       folder,
       lang: langChoices.some(([v]) => v === lang) ? lang : 'zh',
     }));
     const rowHtml = (entry = { folder: '', lang: 'zh' }) => `
       <div class="mapping-row">
-        <input type="text" class="fmap-folder" value="${esc(entry.folder)}" placeholder="子目录名（如：华语、欧美）" />
+        <input type="text" class="fmap-folder" value="${esc(entry.folder)}" placeholder="${esc(L('子目录名（如：华语、欧美）', 'Subfolder name (e.g. Chinese, Pop)'))}" />
         <select class="fmap-lang">
           ${langChoices.map(([v, l]) => `<option value="${esc(v)}"${v === entry.lang ? ' selected' : ''}>${esc(l)}</option>`).join('')}
         </select>
-        <button type="button" class="icon-btn fmap-remove" title="删除此规则" aria-label="删除此规则">✕</button>
+        <button type="button" class="icon-btn fmap-remove" title="${esc(L('删除此规则', 'Remove rule'))}" aria-label="${esc(L('删除此规则', 'Remove rule'))}">✕</button>
       </div>
     `;
-    app.openDialog('目录语种映射设置', `
+    app.openDialog(L('目录语种映射设置', 'Folder Language Mapping'), `
       <form id="folder-map-form" class="form-stack">
         <label class="check-row">
           <input type="checkbox" name="enabled" ${prefs.folderLangEnabled ? 'checked' : ''} />
-          <span>启用按子目录名自动推断语种（关闭则不自动猜测）</span>
+          <span>${L('启用按子目录名自动推断语种（关闭则不自动猜测）', 'Infer language automatically from subfolder names')}</span>
         </label>
         <div class="field">
-          <span>映射规则（目录名 → 语种）</span>
+          <span>${L('映射规则（目录名 → 语种）', 'Mapping Rules (Folder → Language)')}</span>
           <div id="fmap-rows" class="mapping-list">
-            ${(rows.length ? rows : [{ folder: '华语', lang: 'zh' }]).map(rowHtml).join('')}
+            ${(rows.length ? rows : [{ folder: L('华语', 'Chinese'), lang: 'zh' }]).map(rowHtml).join('')}
           </div>
           <div style="margin-top:4px">
-            <button type="button" id="fmap-add-row" class="btn btn-sm">+ 添加一条映射规则</button>
+            <button type="button" id="fmap-add-row" class="btn btn-sm">${L('+ 添加一条映射规则', '+ Add Rule')}</button>
           </div>
         </div>
-        <div class="track-sub">保存后将立即重新应用到当前已扫描文件列表，无需重扫磁盘。</div>
+        <div class="track-sub">${L('保存后将立即重新应用到当前已扫描文件列表，无需重扫磁盘。', 'Changes apply immediately to the current scanned list without rescanning disk.')}</div>
         <div class="form-actions">
-          <button type="button" id="fmap-cancel" class="btn">取消</button>
-          <button type="submit" class="btn btn-primary">保存并重新映射</button>
+          <button type="button" id="fmap-cancel" class="btn">${L('取消', 'Cancel')}</button>
+          <button type="submit" class="btn btn-primary">${L('保存并重新映射', 'Save & Remap')}</button>
         </div>
       </form>
     `);
@@ -189,7 +255,7 @@ export function createIngestView(app, state, ensureFfmpeg) {
           }
         }
         await app.refreshState();
-        toast(folderLangEnabled ? '目录语种映射已更新并重新应用。' : '已关闭目录自动语种映射。');
+        toast(folderLangEnabled ? L('目录语种映射已更新并重新应用。', 'Folder language mapping updated and applied.') : L('已关闭目录自动语种映射。', 'Folder language mapping disabled.'));
         app.closeDialog();
         renderIngestShell();
       } catch (err) { toast(err.message, 'error'); }
@@ -203,50 +269,52 @@ export function createIngestView(app, state, ensureFfmpeg) {
 
     main.innerHTML = `
       <div class="page-header">
-        <h1>本地目录批量入库</h1>
-        <div class="row-actions">
-          <button type="button" id="ingest-map-btn" class="btn btn-sm">目录映射：${prefs.folderLangEnabled ? '已开启' : '已关闭'}</button>
-          <span class="source-pill ${state.ffmpeg.available ? 'ok' : ''}">FFmpeg：${state.ffmpeg.available ? '已就绪' : '未检测'}</span>
-        </div>
+        <h1>${L('本地目录批量入库', 'Batch Ingest from Local Folder')}</h1>
+        <span class="source-pill ${state.ffmpeg.available ? 'ok' : ''}">FFmpeg: ${state.ffmpeg.available ? L('已就绪', 'Ready') : L('未检测', 'Not Found')}</span>
       </div>
       <div class="section-card">
         <div class="toolbar-stack" style="margin-bottom:0">
           <div class="toolbar-row">
-            <input id="ingest-path" class="search-input search-input-full" placeholder="点击右侧「选择文件夹」，或输入本机音乐目录绝对路径" value="${esc(state.scannedPath)}" />
-            <button type="button" id="ingest-pick-btn" class="btn">选择文件夹</button>
-            <button type="button" id="ingest-scan-btn" class="btn btn-primary">扫描目录</button>
+            <input id="ingest-path" class="search-input search-input-full" placeholder="${esc(L('点击右侧「选择文件夹」，或输入本机音乐目录绝对路径', 'Click "Choose Folder" or enter an absolute local music folder path'))}" value="${esc(state.scannedPath)}" />
+            <button type="button" id="ingest-pick-btn" class="btn">${L('选择文件夹', 'Choose Folder')}</button>
+            <button type="button" id="ingest-scan-btn" class="btn btn-primary">${state.scannedFiles.length ? L('重新扫描', 'Rescan') : L('扫描目录', 'Scan Folder')}</button>
           </div>
           ${recentDirs.length ? `
             <div class="recent-dirs-row">
-              <span class="track-sub">最近目录：</span>
+              <span class="track-sub">${L('最近目录：', 'Recent:')}</span>
               ${recentDirs.map((d) => `<button type="button" class="chip-btn recent-dir-btn" data-dir="${esc(d)}" title="${esc(d)}">${esc(d)}</button>`).join('')}
             </div>` : ''}
-          <div id="ingest-action-row" class="toolbar-row ${state.scannedFiles.length ? '' : 'hidden'}">
-            <label class="check-row"><input type="checkbox" id="ingest-loudness" ${state.ffmpeg.available ? 'checked' : 'disabled'} /><span>入库时自动均衡音量（响度）</span></label>
-            <select id="ingest-mode" class="btn btn-sm">
-              <option value="auto">上传通道：自动（>100MB 走 R2 直传）</option>
-              <option value="worker">强制经 Worker（≤100MB）</option>
-              <option value="direct">强制 R2 S3 直传</option>
-            </select>
-            <div class="row-actions" style="margin-left:auto">
-              <button type="button" id="ingest-preloud-btn" class="btn btn-sm" ${state.ffmpeg.available && state.selectedLocalIds.size ? '' : 'disabled'}>提前测算响度</button>
-              <button type="button" id="ingest-ai-lang-btn" class="btn btn-sm" ${state.selectedLocalIds.size ? '' : 'disabled'}>AI 判语种</button>
-              <button type="button" id="ingest-batch-meta-btn" class="btn btn-sm" ${state.selectedLocalIds.size ? '' : 'disabled'}>批量改标签</button>
-              <button type="button" id="ingest-start-btn" class="btn btn-primary">开始入库（已选 ${state.selectedLocalIds.size} 首）</button>
+          <div class="ingest-options-bar">
+            <div class="ingest-options-left">
+              <label class="check-row"><input type="checkbox" id="ingest-loudness" ${state.ffmpeg.available ? 'checked' : 'disabled'} /><span>${L('入库时自动均衡音量', 'Auto loudness on ingest')}</span></label>
+              <select id="ingest-mode" class="btn btn-sm">
+                <option value="auto">${L('上传：自动（>100MB 走 R2）', 'Upload: Auto (>100MB R2)')}</option>
+                <option value="worker">${L('强制经 Worker（≤100MB）', 'Force via Worker (≤100MB)')}</option>
+                <option value="direct">${L('强制 R2 S3 直传', 'Force R2 S3 Direct')}</option>
+              </select>
             </div>
+            <button type="button" id="ingest-map-btn" class="btn btn-sm">${L('文件夹语种映射：', 'Folder Language Map: ')}${prefs.folderLangEnabled ? L('已开启', 'On') : L('已关闭', 'Off')}</button>
           </div>
         </div>
       </div>
-      <div id="ingest-filter-wrap" class="toolbar-stack ${state.scannedFiles.length ? '' : 'hidden'}">
-        <div class="toolbar-row">
-          <input id="ingest-search" class="search-input search-input-full" type="search" placeholder="筛选已扫描曲目（歌名、歌手、专辑、路径）…" value="${esc(state.ingestQ)}" />
-        </div>
-        <div class="toolbar-row">
+      <div id="ingest-filter-wrap" class="${state.scannedFiles.length ? '' : 'hidden'}">
+        <div class="ingest-filter-bar">
           <div class="segmented" role="tablist">
-            <button type="button" class="seg-btn ${state.ingestFilter === 'all' ? 'active' : ''}" data-iflt="all">全部 (${state.scannedFiles.length})</button>
-            <button type="button" class="seg-btn ${state.ingestFilter === 'clean' ? 'active' : ''}" data-iflt="clean">无重复</button>
-            <button type="button" class="seg-btn ${state.ingestFilter === 'dup' ? 'active' : ''}" data-iflt="dup">疑似重复</button>
+            <button type="button" class="seg-btn ${state.ingestFilter === 'all' ? 'active' : ''}" data-iflt="all">${L(`全部 (${state.scannedFiles.length})`, `All (${state.scannedFiles.length})`)}</button>
+            <button type="button" class="seg-btn ${state.ingestFilter === 'clean' ? 'active' : ''}" data-iflt="clean">${L('无重复', 'Unique')}</button>
+            <button type="button" class="seg-btn ${state.ingestFilter === 'dup' ? 'active' : ''}" data-iflt="dup">${L('疑似重复', 'Possible Duplicates')}</button>
           </div>
+          <input id="ingest-search" class="search-input" type="search" placeholder="${esc(L('筛选已扫描曲目（歌名、歌手、专辑、路径）…', 'Filter scanned tracks (title, artist, album, path)…'))}" value="${esc(state.ingestQ)}" />
+          <button type="button" id="ingest-cols-btn" class="btn btn-sm">${L('列设置', 'Columns')}</button>
+          <button type="button" id="ingest-rescan-btn" class="btn btn-sm" title="${esc(L('重新读取磁盘文件（改名、增删文件后点击刷新）', 'Rescan disk folder after renaming, adding, or removing files'))}">${L('刷新列表', 'Refresh')}</button>
+        </div>
+        <div id="ingest-action-row" class="ingest-batch-bar">
+          <div class="ingest-batch-left">
+            <button type="button" id="ingest-preloud-btn" class="btn btn-sm" ${state.ffmpeg.available && state.selectedLocalIds.size ? '' : 'disabled'}>${L('提前测算响度', 'Pre-measure Loudness')}</button>
+            <button type="button" id="ingest-ai-lang-btn" class="btn btn-sm" ${state.selectedLocalIds.size ? '' : 'disabled'}>${L('AI 判语种', 'AI Detect Language')}</button>
+            <button type="button" id="ingest-batch-meta-btn" class="btn btn-sm" ${state.selectedLocalIds.size ? '' : 'disabled'}>${L('批量改标签', 'Batch Edit Tags')}</button>
+          </div>
+          <button type="button" id="ingest-start-btn" class="btn btn-primary">${L(`开始入库（已选 ${state.selectedLocalIds.size} 首）`, `Start Ingest (${state.selectedLocalIds.size} selected)`)}</button>
         </div>
       </div>
       <div id="ingest-content"></div>
@@ -254,9 +322,13 @@ export function createIngestView(app, state, ensureFfmpeg) {
 
     const doScan = async (rawPath) => {
       const targetPath = String(rawPath || document.getElementById('ingest-path')?.value || '').trim();
-      if (!targetPath) return toast('请输入或选择本地目录路径。', 'error');
+      if (!targetPath) return toast(L('请输入或选择本地目录路径。', 'Enter or choose a local folder path.'), 'error');
       const btn = document.getElementById('ingest-scan-btn');
-      if (btn) { btn.disabled = true; btn.textContent = '扫描中…'; }
+      const rescanBtn = document.getElementById('ingest-rescan-btn');
+      if (btn) { btn.disabled = true; btn.textContent = L('扫描中…', 'Scanning…'); }
+      if (rescanBtn) { rescanBtn.disabled = true; rescanBtn.textContent = L('刷新中…', 'Refreshing…'); }
+      const contentBox = document.getElementById('ingest-content');
+      if (contentBox) contentBox.innerHTML = skeletonTableHtml(6, 6);
       try {
         const res = await api('/api/local/scan', { method: 'POST', body: { path: targetPath, checkDuplicates: true } });
         state.scannedPath = res.path;
@@ -267,11 +339,13 @@ export function createIngestView(app, state, ensureFfmpeg) {
         state.ffmpeg = { checked: true, ...(res.ffmpeg || { available: false }) };
         state.selectedLocalIds = new Set(state.scannedFiles.filter((f) => !f.duplicates?.length).map((f) => f.id));
         pushRecentDir(res.path);
-        toast(`扫描完成：发现 ${state.scannedFiles.length} 首音频。`);
+        toast(L(`扫描完成：发现 ${state.scannedFiles.length} 首音频。`, `Scan complete: found ${state.scannedFiles.length} audio files.`), 'success');
         renderIngestShell();
       } catch (err) {
         toast(err.message, 'error');
-        if (btn) { btn.disabled = false; btn.textContent = '扫描目录'; }
+        if (btn) { btn.disabled = false; btn.textContent = state.scannedFiles.length ? L('重新扫描', 'Rescan') : L('扫描目录', 'Scan Folder'); }
+        if (rescanBtn) { rescanBtn.disabled = false; rescanBtn.textContent = L('刷新列表', 'Refresh'); }
+        renderIngestBody();
       }
     };
 
@@ -279,7 +353,7 @@ export function createIngestView(app, state, ensureFfmpeg) {
     document.getElementById('ingest-pick-btn')?.addEventListener('click', async (e) => {
       const btn = e.currentTarget;
       btn.disabled = true;
-      btn.textContent = '等待选择…';
+      btn.textContent = L('等待选择…', 'Choosing…');
       try {
         const res = await api('/api/local/pick-folder', { method: 'POST', body: {} });
         if (res.path) {
@@ -291,10 +365,12 @@ export function createIngestView(app, state, ensureFfmpeg) {
         toast(err.message, 'error');
       } finally {
         btn.disabled = false;
-        btn.textContent = '选择文件夹';
+        btn.textContent = L('选择文件夹', 'Choose Folder');
       }
     });
     document.getElementById('ingest-scan-btn')?.addEventListener('click', () => doScan());
+    document.getElementById('ingest-rescan-btn')?.addEventListener('click', () => doScan(state.scannedPath));
+    document.getElementById('ingest-cols-btn')?.addEventListener('click', () => ingestCols.openConfigDialog(app, renderIngestBody));
     document.getElementById('ingest-path')?.addEventListener('keydown', (e) => {
       if (e.key === 'Enter') { e.preventDefault(); doScan(); }
     });
@@ -316,10 +392,10 @@ export function createIngestView(app, state, ensureFfmpeg) {
     }));
     document.getElementById('ingest-preloud-btn')?.addEventListener('click', async (e) => {
       const chosen = state.scannedFiles.filter((f) => state.selectedLocalIds.has(f.id) && !Number.isFinite(f.trackGainDb));
-      if (!chosen.length) return toast('所选文件均已测过响度。');
+      if (!chosen.length) return toast(L('所选文件均已测过响度。', 'Loudness already measured for all selected files.'));
       const btn = e.currentTarget;
       btn.disabled = true;
-      btn.textContent = `测算中 (${chosen.length})…`;
+      btn.textContent = L(`测算中 (${chosen.length})…`, `Measuring (${chosen.length})…`);
       try {
         const res = await api('/api/local/measure-loudness', {
           method: 'POST',
@@ -334,13 +410,16 @@ export function createIngestView(app, state, ensureFfmpeg) {
             ok += 1;
           }
         }
-        toast(`响度预测完成：成功 ${ok} 首${res.errors?.length ? `，失败 ${res.errors.length} 首` : ''}（入库时将直接复用）。`);
+        toast(L(
+          `响度预测完成：成功 ${ok} 首${res.errors?.length ? `，失败 ${res.errors.length} 首` : ''}（入库时将直接复用）。`,
+          `Loudness measured: ${ok} succeeded${res.errors?.length ? `, ${res.errors.length} failed` : ''} (reused on ingest).`,
+        ));
         renderIngestBody();
       } catch (err) {
         toast(err.message, 'error');
       } finally {
         btn.disabled = !state.ffmpeg.available || state.selectedLocalIds.size === 0;
-        btn.textContent = '提前测算响度';
+        btn.textContent = L('提前测算响度', 'Pre-measure Loudness');
       }
     });
     document.getElementById('ingest-ai-lang-btn')?.addEventListener('click', () => {
@@ -352,7 +431,7 @@ export function createIngestView(app, state, ensureFfmpeg) {
           for (const f of chosen) {
             if (map.has(f.id)) f.language = map.get(f.id);
           }
-          toast(`已应用 ${results.length} 首曲目的 AI 语种判断。`);
+          toast(L(`已应用 ${results.length} 首曲目的 AI 语种判断。`, `Applied AI language tags to ${results.length} tracks.`));
           renderIngestBody();
         },
       });
@@ -360,12 +439,12 @@ export function createIngestView(app, state, ensureFfmpeg) {
     document.getElementById('ingest-batch-meta-btn')?.addEventListener('click', openIngestBatchMetaDialog);
     document.getElementById('ingest-start-btn')?.addEventListener('click', async () => {
       const chosen = state.scannedFiles.filter((f) => state.selectedLocalIds.has(f.id));
-      if (!chosen.length) return toast('请至少选择一首本地音频。', 'error');
+      if (!chosen.length) return toast(L('请至少选择一首本地音频。', 'Select at least one local audio file.'), 'error');
       const measureLoudness = Boolean(document.getElementById('ingest-loudness')?.checked);
       const uploadMode = document.getElementById('ingest-mode')?.value || 'auto';
       try {
         await api('/api/local/ingest', { method: 'POST', body: { items: chosen, measureLoudness, uploadMode } });
-        toast(`已启动批量入库任务（${chosen.length} 首），可在左下角任务队列查看进度。`);
+        toast(L(`已启动批量入库任务（${chosen.length} 首），可在左下角任务队列查看进度。`, `Batch ingest started (${chosen.length} tracks). Check Task Queue for progress.`));
         app.refreshTasks();
       } catch (err) { toast(err.message, 'error'); }
     });
@@ -378,7 +457,7 @@ export function createIngestView(app, state, ensureFfmpeg) {
     if (!box) return;
     const count = state.selectedLocalIds.size;
     const startBtn = document.getElementById('ingest-start-btn');
-    if (startBtn) startBtn.textContent = `开始入库（已选 ${count} 首）`;
+    if (startBtn) startBtn.textContent = L(`开始入库（已选 ${count} 首）`, `Start Ingest (${count} selected)`);
     const batchBtn = document.getElementById('ingest-batch-meta-btn');
     if (batchBtn) batchBtn.disabled = count === 0;
     const aiBtn = document.getElementById('ingest-ai-lang-btn');
@@ -387,7 +466,7 @@ export function createIngestView(app, state, ensureFfmpeg) {
     if (preloudBtn) preloudBtn.disabled = !state.ffmpeg.available || count === 0;
 
     if (!state.scannedFiles.length) {
-      box.innerHTML = '<div class="empty-state">点击「选择文件夹」或输入本地目录路径后扫描，即可试听、提前测算响度、AI 判语种并一键入库。</div>';
+      box.innerHTML = `<div class="empty-state">${L('点击「选择文件夹」或输入本地目录路径后扫描，即可试听、提前测算响度、AI 判语种并一键入库。', 'Click "Choose Folder" or enter a local folder path to scan, preview, measure loudness, detect language with AI, and ingest.')}</div>`;
       return;
     }
 
@@ -403,61 +482,36 @@ export function createIngestView(app, state, ensureFfmpeg) {
     const start = state.ingestPage * state.ingestPageSize;
     const pageFiles = files.slice(start, start + state.ingestPageSize);
 
+    const checkAllHtml = `<input type="checkbox" id="ingest-check-all" ${files.length && files.every((f) => state.selectedLocalIds.has(f.id)) ? 'checked' : ''} />`;
     box.innerHTML = `
       <div class="table-wrap">
-        <table class="data-table">
-          <thead>
-            <tr>
-              <th style="width:34px"><input type="checkbox" id="ingest-check-all" ${files.length && files.every((f) => state.selectedLocalIds.has(f.id)) ? 'checked' : ''} /></th>
-              <th>曲目（点击封面试听）</th>
-              <th>专辑</th>
-              <th>语种</th>
-              <th class="num-cell">响度</th>
-              <th class="num-cell">大小</th>
-              <th>查重</th>
-              <th style="width:72px"></th>
-            </tr>
-          </thead>
+        <table class="data-table data-table-resizable" id="ingest-data-table">
+          ${ingestCols.renderColGroup({ hasCheck: true, actionWidth: 74 })}
+          <thead>${ingestCols.renderHeaderCells({ checkAllHtml, actionWidth: 74 })}</thead>
           <tbody>
             ${pageFiles.length ? pageFiles.map((f) => {
               const checked = state.selectedLocalIds.has(f.id);
               return `
                 <tr data-local-id="${esc(f.id)}" class="${checked ? 'selected' : ''}">
                   <td><input type="checkbox" class="local-check" data-id="${esc(f.id)}" ${checked ? 'checked' : ''} /></td>
-                  <td>
-                    <div class="track-cell">
-                      ${coverThumbHtml({
-                        src: f.hasCover ? `/api/local/file/${encodeURIComponent(f.id)}/cover` : '',
-                        id: f.id,
-                        attr: 'data-local-dbl',
-                      })}
-                      <div style="min-width:0">
-                        <div class="track-title">${esc(f.title)}</div>
-                        <div class="track-sub">${esc(f.artist || '未知歌手')} · <span class="track-path" title="${esc(f.path)}">${esc(f.path)}</span></div>
-                      </div>
-                    </div>
-                  </td>
-                  <td>${esc(f.album || '—')}</td>
-                  <td>${esc(langLabel(f.language))}</td>
-                  <td class="num-cell">${Number.isFinite(f.trackGainDb) ? `${Number(f.trackGainDb).toFixed(1)} dB` : '—'}</td>
-                  <td class="num-cell">${formatBytes(f.size)}</td>
-                  <td>${f.duplicates?.length ? `<span class="source-pill warn" title="${esc(f.duplicates.map((d) => `${d.title} - ${d.artist}`).join('\n'))}">疑似重复 (${f.duplicates.length})</span>` : '<span class="track-sub">—</span>'}</td>
-                  <td><button type="button" class="btn btn-sm edit-ingest-btn" data-id="${esc(f.id)}">编辑</button></td>
+                  ${ingestCols.renderRowCells(f)}
+                  <td class="sticky-col"><button type="button" class="btn btn-sm edit-ingest-btn" data-id="${esc(f.id)}">${L('编辑', 'Edit')}</button></td>
                 </tr>`;
-            }).join('') : '<tr><td colspan="8" class="empty-state">没有匹配的本地音频</td></tr>'}
+            }).join('') : `<tr><td colspan="${ingestCols.totalColSpan({ hasCheck: true, hasAction: true })}" class="empty-state">${L('没有匹配的本地音频', 'No matching local audio files')}</td></tr>`}
           </tbody>
         </table>
       </div>
       <div class="pagination-bar">
-        <span class="track-sub">筛选匹配 ${files.length} 首 · 已选 ${count} 首</span>
+        <span class="track-sub">${L(`筛选匹配 ${files.length} 首 · 已选 ${count} 首`, `${files.length} matched · ${count} selected`)}</span>
         <div class="pagination-controls">
-          <button type="button" id="ing-prev" class="btn btn-sm" ${state.ingestPage === 0 ? 'disabled' : ''}>上一页</button>
-          <span class="page-indicator">第 ${state.ingestPage + 1} / ${totalPages} 页</span>
-          <button type="button" id="ing-next" class="btn btn-sm" ${state.ingestPage + 1 < totalPages ? '' : 'disabled'}>下一页</button>
+          <button type="button" id="ing-prev" class="btn btn-sm" ${state.ingestPage === 0 ? 'disabled' : ''}>${L('上一页', 'Prev')}</button>
+          <span class="page-indicator">${L(`第 ${state.ingestPage + 1} / ${totalPages} 页`, `Page ${state.ingestPage + 1} / ${totalPages}`)}</span>
+          <button type="button" id="ing-next" class="btn btn-sm" ${state.ingestPage + 1 < totalPages ? '' : 'disabled'}>${L('下一页', 'Next')}</button>
         </div>
       </div>
     `;
 
+    ingestCols.bindResize(document.getElementById('ingest-data-table'));
     document.getElementById('ingest-check-all')?.addEventListener('change', (e) => {
       if (e.target.checked) files.forEach((f) => state.selectedLocalIds.add(f.id));
       else files.forEach((f) => state.selectedLocalIds.delete(f.id));

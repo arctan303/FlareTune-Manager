@@ -1,4 +1,5 @@
 import { api, apiUpload, coverSrc, esc, isLocalSource, sourceShortLabel, toast } from './api.js';
+import { L } from './i18n.js';
 
 /**
  * Reusable cover editor widget (supports local & third-party tracks).
@@ -12,22 +13,22 @@ export function mountCoverField(container, { coverUrl = '', isLocal = true, cust
   const render = () => {
     const hasCover = Boolean(state.previewUrl);
     const canClear = isLocal ? hasCover : (Boolean(customCover) || state.mode === 'set');
-    const clearLabel = isLocal ? '移除封面' : '恢复来源封面';
+    const clearLabel = isLocal ? L('移除封面', 'Remove Cover') : L('恢复来源封面', 'Restore Source Cover');
     container.innerHTML = `
       <div class="cover-editor">
         <div class="cover-preview-box">
-          ${hasCover ? `<img src="${esc(state.previewUrl)}" referrerpolicy="no-referrer" alt="" />` : '<span class="muted">无封面</span>'}
+          ${hasCover ? `<img src="${esc(state.previewUrl)}" referrerpolicy="no-referrer" alt="" />` : `<span class="muted">${L('无封面', 'No Cover')}</span>`}
         </div>
         <div class="cover-editor-actions">
           <div class="row-actions">
             <label class="btn btn-sm cover-upload-label">
-              上传封面
+              ${L('上传封面', 'Upload Cover')}
               <input type="file" accept="image/jpeg,image/png,image/webp" class="hidden" id="cover-file-input" />
             </label>
             ${canClear ? `<button type="button" class="btn btn-sm" id="cover-clear-btn">${clearLabel}</button>` : ''}
           </div>
           <div class="muted" style="font-size:12px;">
-            ${state.mode === 'set' ? '已上传新封面，点击底部保存后生效。' : (state.mode === 'clear' ? (isLocal ? '保存后将移除封面。' : '保存后将恢复为来源默认封面。') : '支持 JPG / PNG / WebP（最大 8 MB）。')}
+            ${state.mode === 'set' ? L('已上传新封面，点击底部保存后生效。', 'New cover uploaded. Click Save below to apply.') : (state.mode === 'clear' ? (isLocal ? L('保存后将移除封面。', 'Cover will be removed after saving.') : L('保存后将恢复为来源默认封面。', 'Default source cover will be restored after saving.')) : L('支持 JPG / PNG / WebP（最大 8 MB）。', 'Supports JPG / PNG / WebP (max 8 MB).'))}
           </div>
         </div>
       </div>
@@ -37,12 +38,12 @@ export function mountCoverField(container, { coverUrl = '', isLocal = true, cust
       const file = fileInput.files?.[0];
       if (!file) return;
       try {
-        toast('正在上传封面…');
+        toast(L('正在上传封面…', 'Uploading cover…'));
         const res = await apiUpload('/api/catalog/media/cover', file);
         state = { mode: 'set', coverRef: res.coverRef, previewUrl: URL.createObjectURL(file) };
         emit();
         render();
-        toast('封面已上传，请保存修改', 'success');
+        toast(L('封面已上传，请保存修改', 'Cover uploaded. Save changes to apply.'), 'success');
       } catch (err) {
         toast(err.message, 'error');
       }
@@ -63,7 +64,7 @@ export function mountSingleEntityPicker(container, {
   kind = 'artist',
   source = 'local',
   initial = null,
-  placeholder = '搜索名称…',
+  placeholder = L('搜索名称…', 'Search by name…'),
   allowCreate = true,
   onChange,
 }) {
@@ -74,7 +75,7 @@ export function mountSingleEntityPicker(container, {
   let timer = null;
 
   const endpoint = kind === 'album' ? '/api/catalog/albums' : '/api/catalog/artists';
-  const createLabel = kind === 'album' ? '新建本地专辑' : '新建本地歌手';
+  const createLabel = kind === 'album' ? L('新建本地专辑', 'Create Local Album') : L('新建本地歌手', 'Create Local Artist');
 
   const emit = () => onChange(selected);
 
@@ -102,9 +103,9 @@ export function mountSingleEntityPicker(container, {
       `;
     }).join('');
     const createBtn = allowCreate && (isLocalSource(source) || source === 'all') && trimmed
-      ? `<button type="button" class="picker-option picker-create" data-create="${esc(trimmed)}">+ ${createLabel}「${esc(trimmed)}」</button>`
+      ? `<button type="button" class="picker-option picker-create" data-create="${esc(trimmed)}">+ ${createLabel}${L(`「${esc(trimmed)}」`, ` "${esc(trimmed)}"`)}</button>`
       : '';
-    dd.innerHTML = rows + createBtn || '<div class="muted" style="padding:8px 10px;font-size:12px;">未找到匹配项</div>';
+    dd.innerHTML = rows + createBtn || `<div class="muted" style="padding:8px 10px;font-size:12px;">${L('未找到匹配项', 'No matches found')}</div>`;
     dd.querySelectorAll('.picker-option[data-id]').forEach((btn) => {
       btn.addEventListener('mousedown', (e) => {
         e.preventDefault();
@@ -125,7 +126,7 @@ export function mountSingleEntityPicker(container, {
         selected = { id: created.id, name: created.displayName || created.title || created.name };
         open = false;
         query = '';
-        toast(`已创建${kind === 'album' ? '专辑' : '歌手'}：${selected.name}`, 'success');
+        toast(kind === 'album' ? L(`已创建专辑：${selected.name}`, `Album created: ${selected.name}`) : L(`已创建歌手：${selected.name}`, `Artist created: ${selected.name}`), 'success');
         emit();
         render();
       } catch (err) { toast(err.message, 'error'); }
@@ -137,11 +138,11 @@ export function mountSingleEntityPicker(container, {
       <div class="entity-picker">
         ${selected ? `
           <div class="picker-selected-row">
-            <span class="entity-chip">${esc(selected.name)}<button type="button" class="chip-x" title="清除">×</button></span>
+            <span class="entity-chip">${esc(selected.name)}<button type="button" class="chip-x" title="${esc(L('清除', 'Clear'))}">×</button></span>
           </div>
         ` : ''}
         <div class="picker-input-wrap">
-          <input type="text" class="picker-search-input" placeholder="${esc(selected ? '搜索更换…' : placeholder)}" value="${esc(query)}" />
+          <input type="text" class="picker-search-input" placeholder="${esc(selected ? L('搜索更换…', 'Search to replace…') : placeholder)}" value="${esc(query)}" />
           <div class="picker-dropdown hidden"></div>
         </div>
       </div>
@@ -200,14 +201,14 @@ export function mountMultiArtistPicker(container, { initialArtists = [], source 
       return `
         <button type="button" class="picker-option" data-id="${esc(item.id)}" data-name="${esc(label)}">
           <span>${esc(label)}</span>
-          <span class="muted" style="font-size:11px;">${esc(srcLabel)}${item.defaultForName ? ' · 同名默认' : ''}</span>
+          <span class="muted" style="font-size:11px;">${esc(srcLabel)}${item.defaultForName ? L(' · 同名默认', ' · Default') : ''}</span>
         </button>
       `;
     }).join('');
     const createBtn = trimmed
-      ? `<button type="button" class="picker-option picker-create" data-create="${esc(trimmed)}">+ 新建本地歌手「${esc(trimmed)}」</button>`
+      ? `<button type="button" class="picker-option picker-create" data-create="${esc(trimmed)}">+ ${L(`新建本地歌手「${esc(trimmed)}」`, `Create Local Artist "${esc(trimmed)}"`)}</button>`
       : '';
-    dd.innerHTML = rows + createBtn || '<div class="muted" style="padding:8px 10px;font-size:12px;">输入关键词搜索或快建本地歌手</div>';
+    dd.innerHTML = rows + createBtn || `<div class="muted" style="padding:8px 10px;font-size:12px;">${L('输入关键词搜索或快建本地歌手', 'Type to search or create a local artist')}</div>`;
     dd.querySelectorAll('.picker-option[data-id]').forEach((btn) => {
       btn.addEventListener('mousedown', (e) => {
         e.preventDefault();
@@ -229,7 +230,7 @@ export function mountMultiArtistPicker(container, { initialArtists = [], source 
         list.push({ id: created.id, name: created.displayName || created.name });
         query = '';
         open = false;
-        toast(`已创建本地歌手：${created.displayName || created.name}`, 'success');
+        toast(L(`已创建本地歌手：${created.displayName || created.name}`, `Local artist created: ${created.displayName || created.name}`), 'success');
         emit();
         render();
       } catch (err) { toast(err.message, 'error'); }
@@ -243,13 +244,13 @@ export function mountMultiArtistPicker(container, { initialArtists = [], source 
           ${list.length ? list.map((a, idx) => `
             <span class="entity-chip">
               <span>${esc(a.name)}</span>
-              ${idx > 0 ? `<button type="button" class="chip-up" data-idx="${idx}" title="上移">↑</button>` : ''}
-              <button type="button" class="chip-x" data-idx="${idx}" title="移除">×</button>
+              ${idx > 0 ? `<button type="button" class="chip-up" data-idx="${idx}" title="${esc(L('上移', 'Move up'))}">↑</button>` : ''}
+              <button type="button" class="chip-x" data-idx="${idx}" title="${esc(L('移除', 'Remove'))}">×</button>
             </span>
-          `).join('') : '<span class="muted" style="font-size:12px;">尚未关联歌手，请在下方搜索添加</span>'}
+          `).join('') : `<span class="muted" style="font-size:12px;">${L('尚未关联歌手，请在下方搜索添加', 'No artists linked yet. Search below to add.')}</span>`}
         </div>
         <div class="picker-input-wrap">
-          <input type="text" class="picker-search-input" placeholder="搜索并添加本地歌手，或输入新歌手名快建…" value="${esc(query)}" />
+          <input type="text" class="picker-search-input" placeholder="${esc(L('搜索并添加本地歌手，或输入新歌手名快建…', 'Search artists to add, or type a new local artist name…'))}" value="${esc(query)}" />
           <div class="picker-dropdown hidden"></div>
         </div>
       </div>

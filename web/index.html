@@ -4,6 +4,7 @@
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>FlareTune Manager</title>
+  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 108 108'%3E%3Crect width='108' height='108' rx='24' fill='%23111113'/%3E%3Cg transform='translate(53.5 53.5) scale(1.24)' fill='%23FAFAFA'%3E%3Cpath d='M-1.5,-21.6 Q-1.5,-23.7 0.56,-23.31 L17.45,-20.1 Q19.1,-19.79 19.1,-18.11 V-15.14 Q19.1,-13.58 17.57,-13.87 L7.69,-15.75 Q6.1,-16.05 6.1,-14.43 V10.8 C6.1,12.45 5.9,13.83 5.605,14.87 A12.6,10.2 -14.9 1,1 -2.15,3.45 Q-1.5,3.62 -1.5,3.12 Z'/%3E%3C/g%3E%3C/svg%3E" />
   <link rel="stylesheet" href="/style.css" />
 </head>
 <body>
@@ -11,45 +12,46 @@
     <!-- Unconnected Gate -->
     <main id="connect-gate" class="connect-gate hidden">
       <section class="gate-brand">
-        <div class="brand-mark">
-          <svg width="26" height="26" viewBox="0 0 24 24" fill="none" aria-hidden="true">
-            <path d="M9 18V5l10-2v11" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
-            <circle cx="6.5" cy="18" r="2.5" fill="currentColor"/>
-            <circle cx="16.5" cy="14" r="2.5" fill="currentColor"/>
-          </svg>
-          <span>FlareTune Manager</span>
+        <div class="brand-mark-row">
+          <div class="brand-mark">
+            <svg class="brand-note-icon brand-note-lg" viewBox="-20 -25 40 50" fill="currentColor" aria-hidden="true" focusable="false">
+              <path d="M-1.5,-21.6 Q-1.5,-23.7 0.56,-23.31 L17.45,-20.1 Q19.1,-19.79 19.1,-18.11 V-15.14 Q19.1,-13.58 17.57,-13.87 L7.69,-15.75 Q6.1,-16.05 6.1,-14.43 V10.8 C6.1,12.45 5.9,13.83 5.605,14.87 A12.6,10.2 -14.9 1,1 -2.15,3.45 Q-1.5,3.62 -1.5,3.12 Z" />
+            </svg>
+            <span>FlareTune Manager</span>
+          </div>
+          <button type="button" id="gate-lang-btn" class="btn btn-sm" data-i18n="lang.toggle">EN</button>
         </div>
-        <h1>本地曲库管理与站点维护</h1>
-        <p class="gate-sub">在本机整理歌曲、歌手、专辑与歌词，支持本地文件夹批量入库、本机 AI 整理与 Cloudflare 备份维护。</p>
+        <h1 data-i18n="gate.headline">本地曲库管理与站点维护</h1>
+        <p class="gate-sub" data-i18n="gate.sub">在本机整理歌曲、歌手、专辑与歌词，支持本地文件夹批量入库、本机 AI 整理与 Cloudflare 备份维护。</p>
         <div id="gate-profiles" class="gate-profiles"></div>
       </section>
       <section class="gate-card">
-        <h2>连接实例</h2>
+        <h2 data-i18n="gate.cardTitle">连接实例</h2>
         <form id="gate-connect-form" class="form-stack">
           <label class="field">
-            <span>站点备注名</span>
-            <input type="text" name="name" placeholder="例如：我的音乐站 / 开发站" required />
+            <span data-i18n="gate.nameLabel">站点备注名</span>
+            <input type="text" name="name" data-i18n-placeholder="gate.namePlaceholder" placeholder="例如：我的音乐站 / 开发站" required />
           </label>
           <label class="field">
-            <span>站点网址</span>
+            <span data-i18n="gate.urlLabel">站点网址</span>
             <input type="url" name="baseUrl" placeholder="https://tune.example.com" required />
           </label>
           <label class="field">
-            <span>管理员账号（仅运维直连可留空）</span>
+            <span data-i18n="gate.userLabel">管理员账号（仅运维直连可留空）</span>
             <input type="text" name="username" autocomplete="username" />
           </label>
           <label class="field">
-            <span>管理员密码（仅运维直连可留空）</span>
+            <span data-i18n="gate.passLabel">管理员密码（仅运维直连可留空）</span>
             <input type="password" name="password" autocomplete="current-password" />
           </label>
           <label class="check-row">
             <input type="checkbox" name="rememberPassword" checked />
-            <span>将密码安全保存至本机系统凭据库</span>
+            <span data-i18n="gate.remember">将密码安全保存至本机系统凭据库</span>
           </label>
           <div id="gate-error" class="form-error hidden" role="alert"></div>
-          <div class="form-actions" style="justify-content:space-between;flex-wrap:wrap">
-            <button type="button" class="btn" id="gate-ops-btn" title="站点 503 / 待升级 / 未初始化时可直接进入备份、升级与回滚面板">仅运维 / 升级直连</button>
-            <button type="submit" class="btn btn-primary" id="gate-submit-btn">管理员登录</button>
+          <div class="form-actions flex-between flex-wrap">
+            <button type="button" class="btn" id="gate-ops-btn" data-i18n="gate.opsBtn" data-i18n-title="gate.opsTitle" title="站点 503 / 待升级 / 未初始化时可直接进入备份、升级与回滚面板">仅运维 / 升级直连</button>
+            <button type="submit" class="btn btn-primary" id="gate-submit-btn" data-i18n="gate.submitBtn">管理员登录</button>
           </div>
         </form>
       </section>
@@ -57,39 +59,88 @@
 
     <!-- Main Connected Shell -->
     <div id="shell" class="shell hidden">
-      <aside class="sidebar" aria-label="主导航">
+      <aside class="sidebar" data-i18n-aria="nav.aria" aria-label="主导航">
         <div class="sidebar-brand">
-          <svg width="20" height="20" viewBox="0 0 24 24" fill="none" aria-hidden="true">
-            <path d="M9 18V5l10-2v11" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
-            <circle cx="6.5" cy="18" r="2.5" fill="currentColor"/>
-            <circle cx="16.5" cy="14" r="2.5" fill="currentColor"/>
+          <svg class="brand-note-icon" viewBox="-20 -25 40 50" fill="currentColor" aria-hidden="true" focusable="false">
+            <path d="M-1.5,-21.6 Q-1.5,-23.7 0.56,-23.31 L17.45,-20.1 Q19.1,-19.79 19.1,-18.11 V-15.14 Q19.1,-13.58 17.57,-13.87 L7.69,-15.75 Q6.1,-16.05 6.1,-14.43 V10.8 C6.1,12.45 5.9,13.83 5.605,14.87 A12.6,10.2 -14.9 1,1 -2.15,3.45 Q-1.5,3.62 -1.5,3.12 Z" />
           </svg>
           <span class="brand-title">FT Manager</span>
-          <span id="version-badge" class="version-pill">1.1.0</span>
+          <button type="button" id="version-badge" class="version-pill" data-i18n-title="version.title" title="查看版本与更新">1.1.1</button>
+          <button type="button" id="sidebar-collapse-btn" class="icon-btn sidebar-collapse-btn" data-i18n-title="nav.collapse" data-i18n-aria="nav.collapse" title="折叠侧边栏" aria-label="折叠侧边栏">
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect width="18" height="18" x="3" y="3" rx="2"/><path d="M9 3v18"/></svg>
+          </button>
         </div>
 
-        <nav class="sidebar-nav">
+        <nav id="sidebar-nav-main" class="sidebar-nav">
           <div class="nav-group">
-            <div class="nav-group-title">曲库</div>
-            <button type="button" class="nav-item active" data-view="catalog">曲库管理</button>
-            <button type="button" class="nav-item" data-view="ingest">批量入库</button>
+            <div class="nav-group-title" data-i18n="nav.catalogGroup">曲库</div>
+            <button type="button" class="nav-item active" data-view="catalog" data-i18n-title="nav.catalog" title="曲库管理">
+              <svg class="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><circle cx="12" cy="12" r="2.5"/></svg>
+              <span class="nav-label" data-i18n="nav.catalog">曲库管理</span>
+            </button>
+            <button type="button" class="nav-item" data-view="ingest" data-i18n-title="nav.ingest" title="批量入库">
+              <svg class="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 20h16a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.93a2 2 0 0 1-1.66-.9l-.82-1.2A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13c0 1.1.9 2 2 2Z"/><path d="M12 10v6"/><path d="m9 13 3-3 3 3"/></svg>
+              <span class="nav-label" data-i18n="nav.ingest">批量入库</span>
+            </button>
           </div>
           <div class="nav-group">
-            <div class="nav-group-title">维护</div>
-            <button type="button" class="nav-item" data-view="db">数据库维护</button>
-            <button type="button" class="nav-item" data-view="worker">一键升级与版本</button>
-            <button type="button" class="nav-item" data-view="audit">巡检与状态</button>
+            <div class="nav-group-title" data-i18n="nav.opsGroup">维护</div>
+            <button type="button" class="nav-item" data-view="db" data-i18n-title="nav.db" title="数据库维护">
+              <svg class="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><ellipse cx="12" cy="5" rx="9" ry="3"/><path d="M3 5v14a9 3 0 0 0 18 0V5"/><path d="M3 12a9 3 0 0 0 18 0"/></svg>
+              <span class="nav-label" data-i18n="nav.db">数据库维护</span>
+            </button>
+            <button type="button" class="nav-item" data-view="worker" data-i18n-title="nav.worker" title="一键升级与版本">
+              <svg class="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="10"/><path d="m16 12-4-4-4 4"/><path d="M12 16V8"/></svg>
+              <span class="nav-label" data-i18n="nav.worker">一键升级与版本</span>
+            </button>
+            <button type="button" class="nav-item" data-view="audit" data-i18n-title="nav.audit" title="巡检与状态">
+              <svg class="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M22 12h-4l-3 9L9 3l-3 9H2"/></svg>
+              <span class="nav-label" data-i18n="nav.audit">巡检与状态</span>
+            </button>
+          </div>
+        </nav>
+
+        <nav id="sidebar-nav-settings" class="sidebar-nav hidden" aria-label="Settings">
+          <button type="button" id="settings-back-btn" class="sidebar-back-btn" data-i18n-title="nav.back" title="返回">
+            <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m15 18-6-6 6-6"/></svg>
+            <span class="nav-label" data-i18n="nav.back">返回</span>
+          </button>
+          <div class="nav-group">
+            <div class="nav-group-title" data-i18n="nav.settingsInstGroup">实例与凭据</div>
+            <button type="button" class="nav-item" data-settings-tab="current" data-i18n-title="nav.setCurrent" title="当前实例">
+              <svg class="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect width="20" height="8" x="2" y="2" rx="2" ry="2"/><rect width="20" height="8" x="2" y="14" rx="2" ry="2"/><line x1="6" x2="6.01" y1="6" y2="6"/><line x1="6" x2="6.01" y1="18" y2="18"/></svg>
+              <span class="nav-label" data-i18n="nav.setCurrent">当前实例</span>
+            </button>
+            <button type="button" class="nav-item" data-settings-tab="cf" data-i18n-title="nav.setCf" title="Cloudflare 凭据">
+              <svg class="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M17.5 19H9a7 7 0 1 1 6.71-9h1.79a4.5 4.5 0 1 1 0 9Z"/></svg>
+              <span class="nav-label" data-i18n="nav.setCf">Cloudflare 凭据</span>
+            </button>
+            <button type="button" class="nav-item" data-settings-tab="instances" data-i18n-title="nav.setInstances" title="多实例管理">
+              <svg class="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="10"/><path d="M12 2a14.5 14.5 0 0 0 0 20 14.5 14.5 0 0 0 0-20"/><path d="M2 12h20"/></svg>
+              <span class="nav-label" data-i18n="nav.setInstances">多实例管理</span>
+            </button>
+          </div>
+          <div class="nav-group">
+            <div class="nav-group-title" data-i18n="nav.settingsLocalGroup">本地与偏好</div>
+            <button type="button" class="nav-item" data-settings-tab="ai" data-i18n-title="nav.setAi" title="本机 AI 服务">
+              <svg class="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect width="16" height="16" x="4" y="4" rx="2"/><rect width="6" height="6" x="9" y="9" rx="1"/><path d="M15 2v2"/><path d="M15 20v2"/><path d="M2 15h2"/><path d="M2 9h2"/><path d="M20 15h2"/><path d="M20 9h2"/><path d="M9 2v2"/><path d="M9 20v2"/></svg>
+              <span class="nav-label" data-i18n="nav.setAi">本机 AI 服务</span>
+            </button>
+            <button type="button" class="nav-item" data-settings-tab="local" data-i18n-title="nav.setLocal" title="常规与环境">
+              <svg class="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="21" x2="14" y1="4" y2="4"/><line x1="10" x2="3" y1="4" y2="4"/><line x1="21" x2="12" y1="12" y2="12"/><line x1="8" x2="3" y1="12" y2="12"/><line x1="21" x2="16" y1="20" y2="20"/><line x1="12" x2="3" y1="20" y2="20"/><line x1="14" x2="14" y1="2" y2="6"/><line x1="8" x2="8" y1="10" y2="14"/><line x1="16" x2="16" y1="18" y2="22"/></svg>
+              <span class="nav-label" data-i18n="nav.setLocal">常规与环境</span>
+            </button>
           </div>
         </nav>
 
         <!-- Dedicated Task Queue Status Dock above footer -->
-        <button type="button" id="sidebar-tasks-card" class="task-dock" title="打开后台任务队列">
+        <button type="button" id="sidebar-tasks-card" class="task-dock" data-i18n-title="dock.aria" title="打开后台任务队列">
           <div class="task-dock-top">
             <span class="task-dock-dot" id="task-dock-dot"></span>
-            <span class="task-dock-title" id="task-dock-title">任务队列</span>
-            <span class="task-dock-count" id="task-dock-count">空闲</span>
+            <span class="task-dock-title" id="task-dock-title" data-i18n="dock.title">任务队列</span>
+            <span class="task-dock-count" id="task-dock-count" data-i18n="dock.idle">空闲</span>
           </div>
-          <div class="task-dock-sub" id="task-dock-sub">暂无后台任务</div>
+          <div class="task-dock-sub" id="task-dock-sub" data-i18n="dock.empty">暂无后台任务</div>
           <div class="task-dock-track hidden" id="task-dock-track">
             <div class="task-dock-fill" id="task-dock-fill" style="width:0%"></div>
           </div>
@@ -103,13 +154,12 @@
             <span class="account-meta">
               <span class="account-name-row">
                 <span id="active-instance-name" class="instance-name">-</span>
-                <span id="active-instance-dots" class="tier-dots"></span>
               </span>
               <span id="active-instance-host" class="instance-host">-</span>
             </span>
             <span class="chevron">▴</span>
           </button>
-          <button type="button" id="settings-shortcut-btn" class="icon-btn" title="设置" aria-label="设置">
+          <button type="button" id="settings-shortcut-btn" class="icon-btn" data-i18n-title="settings.label" data-i18n-aria="settings.label" title="设置" aria-label="设置">
             <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
               <circle cx="12" cy="12" r="3"/>
               <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33h.01a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51h.01a1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82v.01a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/>
@@ -123,37 +173,54 @@
       </div>
 
       <!-- Centered Object Edit / Merge Dialog -->
-      <div id="modal-backdrop" class="modal-backdrop hidden" role="dialog" aria-modal="true">
+      <div id="modal-backdrop" class="modal-backdrop" role="dialog" aria-modal="true" aria-hidden="true">
         <div class="modal-panel">
           <div class="modal-header">
             <h3 id="modal-title">-</h3>
-            <button type="button" id="modal-close-btn" class="icon-btn" aria-label="关闭弹窗">✕</button>
+            <button type="button" id="modal-close-btn" class="icon-btn" data-i18n-aria="modal.close" aria-label="关闭弹窗">✕</button>
           </div>
           <div id="modal-body" class="modal-body"></div>
         </div>
       </div>
 
+      <!-- Layered Confirmation Dialog (stacks above edit modals) -->
+      <div id="confirm-backdrop" class="modal-backdrop confirm-backdrop" role="alertdialog" aria-modal="true" aria-hidden="true">
+        <div class="modal-panel modal-sm">
+          <div class="modal-header">
+            <h3 id="confirm-title">-</h3>
+            <button type="button" id="confirm-close-btn" class="icon-btn" data-i18n-aria="modal.close" aria-label="关闭弹窗">✕</button>
+          </div>
+          <div class="modal-body">
+            <p id="confirm-message" class="confirm-message"></p>
+            <div class="form-actions">
+              <button type="button" id="confirm-cancel-btn" class="btn" data-i18n="confirm.cancel">取消</button>
+              <button type="button" id="confirm-ok-btn" class="btn btn-primary" data-i18n="confirm.ok">确定</button>
+            </div>
+          </div>
+        </div>
+      </div>
+
       <!-- On-demand Bottom Mini Audio Preview Bar -->
-      <div id="player-bar" class="player-bar hidden" role="region" aria-label="试听播放器">
+      <div id="player-bar" class="player-bar" role="region" data-i18n-aria="player.aria" aria-label="试听播放器" aria-hidden="true">
         <div class="player-info">
           <img id="player-cover" class="player-cover hidden" alt="" />
           <div class="player-meta">
             <div class="player-title-row">
               <span id="player-title" class="player-title">-</span>
-              <span id="player-source" class="source-pill">本地</span>
+              <span id="player-source" class="source-pill">Local</span>
             </div>
             <div id="player-artist" class="player-artist">-</div>
           </div>
         </div>
         <div class="player-controls">
-          <button type="button" id="player-play-btn" class="btn btn-primary btn-sm">播放</button>
+          <button type="button" id="player-play-btn" class="btn btn-primary btn-sm" data-i18n="player.play">播放</button>
           <span id="player-current" class="time-label">0:00</span>
-          <input type="range" id="player-seek" min="0" max="100" value="0" step="0.1" aria-label="播放进度" />
+          <input type="range" id="player-seek" min="0" max="100" value="0" step="0.1" data-i18n-aria="player.seek" aria-label="播放进度" />
           <span id="player-duration" class="time-label">0:00</span>
         </div>
         <div class="player-right">
-          <input type="range" id="player-volume" min="0" max="1" value="0.85" step="0.05" aria-label="音量" />
-          <button type="button" id="player-close-btn" class="icon-btn" aria-label="关闭试听条">✕</button>
+          <input type="range" id="player-volume" min="0" max="1" value="0.85" step="0.05" data-i18n-aria="player.volume" aria-label="音量" />
+          <button type="button" id="player-close-btn" class="icon-btn" data-i18n-aria="player.close" aria-label="关闭试听条">✕</button>
         </div>
         <audio id="audio-el" preload="metadata"></audio>
       </div>

@@ -42,36 +42,31 @@
 
 需要 Node.js `^22.18.0` 或 `>=24.11.0`；如需本地计算响度，请安装 [FFmpeg](https://ffmpeg.org/) 并加入 `PATH`（或通过 `FLARETUNE_FFMPEG` 指定路径）。
 
-### 方式一：通过 npm 启动（推荐）
-
-默认仅监听 `127.0.0.1` 并自动打开浏览器：
+默认仅监听 `127.0.0.1` 并自动打开浏览器，界面与命令行自动跟随系统语言（支持简体中文 / English）：
 
 ```bash
-npx flaretune-manager
+# 随时运行最新版（推荐）
+npx flaretune-manager@latest
 ```
 
-如需长期使用，也可全局安装：
+如需长期使用，可全局安装并随时一键更新：
 
 ```bash
 npm install -g flaretune-manager
 flaretune-manager
+
+# 后续检查并更新到最新版
+flaretune-manager update
 ```
 
-### 方式二：免安装 GitHub Release 压缩包
-
-前往 [Releases 页面](https://github.com/arctan303/FlareTune-Manager/releases) 下载对应平台的 `flaretune-manager-v1.1.0.tar.gz` 或 `flaretune-manager-v1.1.0.zip`（已内置全部生产依赖，解压即用）：
-
-```bash
-tar -xzf flaretune-manager-v1.1.0.tar.gz
-cd flaretune-manager-v1.1.0
-node cli.mjs start
-```
+> **无法访问 npm 时的离线兜底**：也可前往 [Releases 页面](https://github.com/arctan303/FlareTune-Manager/releases) 下载预打包压缩包（`.tar.gz` / `.zip`，已内置全部生产依赖），解压后运行 `node cli.mjs start`。实例档案、本地备份与系统钥匙串中的密钥与程序目录分离，更新或替换目录时会自动保留。
 
 ### 常用 CLI 命令
 
 默认交互式隐藏输入，也支持 `--stdin` 管道读入，避免明文密钥残留在终端历史中：
 
 ```bash
+flaretune-manager update
 flaretune-manager profile list
 flaretune-manager secret set <实例名或ID> --password [--stdin]
 flaretune-manager secret set <实例名或ID> --setup-secret [--stdin]

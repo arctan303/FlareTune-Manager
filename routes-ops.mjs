@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { join } from 'node:path';
 import { randomMediaId } from './core.mjs';
+import { pickLang, requestLang } from './i18n.mjs';
 import { CloudflareClient, fetchGitHubReleases, listLocalBackups } from './cloudflare.mjs';
 import { cropSquareJpeg } from './loudness.mjs';
 import { RemoteInstance } from './remote.mjs';
@@ -60,13 +61,15 @@ async function resolveOpsTarget({ request, url, session, store, fetchImpl, bodyI
 }
 
 async function resolveCloudflare({ request, url, session, store, fetchImpl, overrideCfProfileId = null, bodyInstanceId = '' }) {
+  const lang = requestLang(request);
+  const t = (zh, en) => pickLang(lang, zh, en);
   const { instance, remote } = await resolveOpsTarget({ request, url, session, store, fetchImpl, bodyInstanceId });
   const cfProfileId = overrideCfProfileId || instance?.cfProfileId;
-  if (!cfProfileId) throw new Error('当前实例尚未关联 Cloudflare 凭据档案。');
+  if (!cfProfileId) throw new Error(t('当前实例尚未关联 Cloudflare 凭据档案。', 'No Cloudflare credential profile is linked to this instance yet.'));
   const cf = await store.findCfProfile(cfProfileId);
-  if (!cf?.savedApiToken) throw new Error('关联的 Cloudflare 档案尚未配置 API Token。');
+  if (!cf?.savedApiToken) throw new Error(t('关联的 Cloudflare 档案尚未配置 API Token。', 'The linked Cloudflare profile does not have an API Token configured.'));
   const apiToken = await store.getCfSecret(cf.id, 'apiToken');
-  if (!apiToken) throw new Error('无法读取 Cloudflare API Token，请重新配置。');
+  if (!apiToken) throw new Error(t('无法读取 Cloudflare API Token，请重新配置。', 'Unable to read the Cloudflare API Token. Please configure it again.'));
   return {
     instance,
     remote,

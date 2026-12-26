@@ -1,15 +1,18 @@
 import {
-  LANG_OPTIONS, api, apiUpload, availabilityLabel, coverSrc, coverThumbHtml, esc,
-  formatDuration, langLabel, sourceBadgeHtml, sourceLabel, toast,
+  api, apiUpload, availabilityLabel, confirmDialog, coverSrc, coverThumbHtml, esc,
+  formatDuration, getLangOptions, langLabel, skeletonTableHtml, sourceBadgeHtml, sourceLabel, toast, withBusy,
 } from './api.js';
+import { L } from './i18n.js';
 import { openAiLanguageTaggerDialog } from './ai-tagger.js';
 import { createEntityCatalogViews } from './catalog-entities.js';
 import { createLyricsCatalogView } from './catalog-lyrics.js';
 import { mountCoverField, mountMultiArtistPicker, mountSingleEntityPicker } from './catalog-pickers.js';
 import { createIngestView } from './ingest.js';
+import { createTableColumns } from './table-columns.js';
 
 function langSelectHtml(name, selected = '', includeKeep = false) {
-  const opts = includeKeep ? [['__keep__', '保持原值'], ...LANG_OPTIONS] : LANG_OPTIONS;
+  const baseOpts = getLangOptions();
+  const opts = includeKeep ? [['__keep__', L('保持原值', 'Keep current')], ...baseOpts] : baseOpts;
   return `<select name="${name}">${opts.map(([v, l]) => `<option value="${esc(v)}"${v === selected ? ' selected' : ''}>${esc(l)}</option>`).join('')}</select>`;
 }
 
@@ -71,7 +74,7 @@ export function createCatalogController(app) {
     const list = app.getState().sources || [];
     if (list.length) return list;
     return [
-      { id: 'local', label: '本地源', enabled: true },
+      { id: 'local', label: L('本地源', 'Local'), enabled: true },
       { id: 'youtube', label: 'YouTube Music', enabled: true },
     ];
   }
@@ -87,14 +90,14 @@ export function createCatalogController(app) {
   function renderCatalogTabs(activeTab, rightActionsHtml = '') {
     return `
       <div class="page-header">
-        <h1>曲库管理</h1>
+        <h1>${L('曲库管理', 'Catalog')}</h1>
         <div class="row-actions">${rightActionsHtml}</div>
       </div>
       <div class="page-tabs" role="tablist">
-        <button type="button" class="page-tab ${activeTab === 'tracks' ? 'active' : ''}" data-ctab="tracks">歌曲</button>
-        <button type="button" class="page-tab ${activeTab === 'artists' ? 'active' : ''}" data-ctab="artists">歌手</button>
-        <button type="button" class="page-tab ${activeTab === 'albums' ? 'active' : ''}" data-ctab="albums">专辑</button>
-        <button type="button" class="page-tab ${activeTab === 'lyrics' ? 'active' : ''}" data-ctab="lyrics">歌词</button>
+        <button type="button" class="page-tab ${activeTab === 'tracks' ? 'active' : ''}" data-ctab="tracks">${L('歌曲', 'Tracks')}</button>
+        <button type="button" class="page-tab ${activeTab === 'artists' ? 'active' : ''}" data-ctab="artists">${L('歌手', 'Artists')}</button>
+        <button type="button" class="page-tab ${activeTab === 'albums' ? 'active' : ''}" data-ctab="albums">${L('专辑', 'Albums')}</button>
+        <button type="button" class="page-tab ${activeTab === 'lyrics' ? 'active' : ''}" data-ctab="lyrics">${L('歌词', 'Lyrics')}</button>
       </div>
     `;
   }
@@ -149,7 +152,7 @@ export function createCatalogController(app) {
     if (!keepSelection) state.selectedIds.clear();
 
     const allBtn = document.querySelector('[data-source="all"]');
-    if (allBtn && state.allTotal != null) allBtn.textContent = `全部 (${state.allTotal})`;
+    if (allBtn && state.allTotal != null) allBtn.textContent = L(`全部 (${state.allTotal})`, `All (${state.allTotal})`);
 
     if (document.getElementById('cat-content')) renderTracksBody();
     else renderTracksShell();
@@ -159,7 +162,7 @@ export function createCatalogController(app) {
     renderTracksShell();
     if (!state.tracksLoaded || forceReload) {
       const box = document.getElementById('cat-content');
-      if (box) box.innerHTML = '<div class="empty-state">正在加载曲目列表…</div>';
+      if (box) box.innerHTML = skeletonTableHtml(6, 5);
       await loadTracks({ keepSelection: !forceReload });
     } else {
       renderTracksBody();
@@ -168,24 +171,24 @@ export function createCatalogController(app) {
 
   function openLoudnessBackfillDialog() {
     ensureFfmpeg().then((ff) => {
-      app.openDialog('批量响度补算（EBU R128）', `
+      app.openDialog(L('批量响度补算（EBU R128）', 'Batch Loudness Backfill (EBU R128)'), `
         <form id="loud-backfill-form" class="form-stack">
           <div class="readonly-box">
-            本机 FFmpeg 状态：<strong>${ff.available ? `已就绪（${esc(ff.version || '可用')}）` : '未检测到，请先安装 FFmpeg 或设置 FLARETUNE_FFMPEG'}</strong>
+            ${L('本机 FFmpeg 状态：', 'Local FFmpeg: ')}<strong>${ff.available ? L(`已就绪（${esc(ff.version || '可用')}）`, `Ready (${esc(ff.version || 'available')})`) : L('未检测到，请先安装 FFmpeg 或设置 FLARETUNE_FFMPEG', 'Not detected. Install FFmpeg or set FLARETUNE_FFMPEG.')}</strong>
           </div>
           <label class="field">
-            <span>本次补算数量上限（仅处理缺少响度的本地曲目）</span>
+            <span>${L('本次补算数量上限（仅处理缺少响度的本地曲目）', 'Max tracks per run (local tracks missing loudness only)')}</span>
             <select name="limit">
-              <option value="50">50 首</option>
-              <option value="100" selected>100 首</option>
-              <option value="300">300 首</option>
-              <option value="500">500 首</option>
+              <option value="50">${L('50 首', '50 tracks')}</option>
+              <option value="100" selected>${L('100 首', '100 tracks')}</option>
+              <option value="300">${L('300 首', '300 tracks')}</option>
+              <option value="500">${L('500 首', '500 tracks')}</option>
             </select>
           </label>
-          <div class="track-sub">任务将在后台运行，进度显示在左下角任务队列，完成后当前列表会自动刷新。</div>
+          <div class="track-sub">${L('任务将在后台运行，进度显示在左下角任务队列，完成后当前列表会自动刷新。', 'Runs in the background. Track progress in the Task Queue; the list refreshes automatically when done.')}</div>
           <div class="form-actions">
-            <button type="button" id="loud-dlg-cancel" class="btn">取消</button>
-            <button type="submit" class="btn btn-primary" ${ff.available ? '' : 'disabled'}>开始后台补算</button>
+            <button type="button" id="loud-dlg-cancel" class="btn">${L('取消', 'Cancel')}</button>
+            <button type="submit" class="btn btn-primary" ${ff.available ? '' : 'disabled'}>${L('开始后台补算', 'Start Backfill')}</button>
           </div>
         </form>
       `);
@@ -195,7 +198,7 @@ export function createCatalogController(app) {
         const limit = Number(new FormData(e.currentTarget).get('limit') || 100);
         try {
           await api('/api/loudness/backfill', { method: 'POST', body: { limit } });
-          toast(`已启动响度补算任务（最多 ${limit} 首）。`);
+          toast(L(`已启动响度补算任务（最多 ${limit} 首）。`, `Loudness backfill started (up to ${limit} tracks).`));
           app.closeDialog();
           app.refreshTasks();
         } catch (err) { toast(err.message, 'error'); }
@@ -217,20 +220,20 @@ export function createCatalogController(app) {
     let batchArtists = null;
     let batchAlbum = null;
 
-    app.openDialog(`批量编辑（已选 ${items.length} 首）`, `
+    app.openDialog(L(`批量编辑（已选 ${items.length} 首）`, `Batch Edit (${items.length} selected)`), `
       <form id="batch-edit-form" class="form-stack">
-        <div class="readonly-box">已选：本地源 ${localCount} 首${extCount ? `，三方已入库 ${extCount} 首（均支持批量修改语种、歌手与专辑）` : ''}</div>
-        <label class="field"><span>统一语种</span>${langSelectHtml('language', '__keep__', true)}</label>
+        <div class="readonly-box">${L(`已选：本地源 ${localCount} 首${extCount ? `，三方已入库 ${extCount} 首（均支持批量修改语种、歌手与专辑）` : ''}`, `Selected: ${localCount} Local${extCount ? `, ${extCount} External (all support batch language, artist & album updates)` : ''}`)}</div>
+        <label class="field"><span>${L('统一语种', 'Language')}</span>${langSelectHtml('language', '__keep__', true)}</label>
         <div class="modal-section">
-          <div class="modal-section-title">关联实体（留空不改）</div>
-          <div class="field"><span>统一关联歌手</span><div id="batch-artist-picker"></div></div>
-          <div class="field"><span>统一关联专辑</span><div id="batch-album-picker"></div></div>
+          <div class="modal-section-title">${L('关联实体（留空不改）', 'Linked Entities (leave blank to keep)')}</div>
+          <div class="field"><span>${L('统一关联歌手', 'Artists')}</span><div id="batch-artist-picker"></div></div>
+          <div class="field"><span>${L('统一关联专辑', 'Album')}</span><div id="batch-album-picker"></div></div>
         </div>
         <div class="form-actions" style="justify-content:space-between">
-          <button type="button" id="batch-delete-btn" class="btn btn-danger">批量删除 / 移出</button>
+          <button type="button" id="batch-delete-btn" class="btn btn-danger">${L('批量删除 / 移出', 'Batch Delete / Remove')}</button>
           <div class="row-actions">
-            <button type="button" id="batch-cancel-btn" class="btn">取消</button>
-            <button type="submit" class="btn btn-primary">应用修改</button>
+            <button type="button" id="batch-cancel-btn" class="btn">${L('取消', 'Cancel')}</button>
+            <button type="submit" class="btn btn-primary">${L('应用修改', 'Apply Changes')}</button>
           </div>
         </div>
       </form>
@@ -245,7 +248,7 @@ export function createCatalogController(app) {
       kind: 'album',
       source: 'all',
       initial: null,
-      placeholder: '搜索专辑（留空不改）…',
+      placeholder: L('搜索专辑（留空不改）…', 'Search album (leave blank to keep)…'),
       onChange: (alb) => { batchAlbum = alb; },
     });
 
@@ -257,16 +260,23 @@ export function createCatalogController(app) {
       if (fd.get('language') !== '__keep__') patch.language = fd.get('language');
       if (batchArtists?.length) patch.artistIds = batchArtists.map((a) => a.id);
       if (batchAlbum?.id) patch.albumId = batchAlbum.id;
-      if (!Object.keys(patch).length) return toast('请至少选择一项要修改的内容。', 'error');
+      if (!Object.keys(patch).length) return toast(L('请至少选择一项要修改的内容。', 'Choose at least one field to update.'), 'error');
       const res = await api('/api/catalog/tracks/batch-update', { method: 'POST', body: { items, patch } });
-      toast(`批量更新完成：成功 ${res.succeeded}${res.skipped ? `，跳过 ${res.skipped}` : ''}，失败 ${res.failed}`);
+      toast(L(
+        `批量更新完成：成功 ${res.succeeded}${res.skipped ? `，跳过 ${res.skipped}` : ''}，失败 ${res.failed}`,
+        `Batch update done: ${res.succeeded} succeeded${res.skipped ? `, ${res.skipped} skipped` : ''}, ${res.failed} failed`,
+      ));
       app.closeDialog();
       await loadTracks();
     });
     document.getElementById('batch-delete-btn')?.addEventListener('click', async () => {
-      if (!confirm(`确定删除/移出所选的 ${items.length} 首曲目？`)) return;
+      if (!await confirmDialog({
+        title: L('批量删除 / 移出曲目', 'Batch Delete / Remove Tracks'),
+        message: L(`确定删除/移出所选的 ${items.length} 首曲目？`, `Delete or remove the ${items.length} selected tracks?`),
+        danger: true,
+      })) return;
       const res = await api('/api/catalog/tracks/batch-delete', { method: 'POST', body: { items } });
-      toast(`批量处理完成：成功 ${res.succeeded}，失败 ${res.failed}`);
+      toast(L(`批量处理完成：成功 ${res.succeeded}，失败 ${res.failed}`, `Batch completed: ${res.succeeded} succeeded, ${res.failed} failed`), res.failed ? 'warn' : 'success');
       app.closeDialog();
       await loadTracks();
     });
@@ -274,10 +284,10 @@ export function createCatalogController(app) {
 
   async function openSingleTrackDialog(summaryOrId, onSaved) {
     const summaryTrack = typeof summaryOrId === 'string'
-      ? (state.tracks.find((t) => t.id === summaryOrId) || { id: summaryOrId, title: '曲目' })
+      ? (state.tracks.find((t) => t.id === summaryOrId) || { id: summaryOrId, title: L('曲目', 'Track') })
       : summaryOrId;
 
-    app.openDialog('加载曲目详情…', '<div class="empty-state">正在读取最新曲目信息…</div>');
+    app.openDialog(L('加载曲目详情…', 'Loading Track…'), `<div class="empty-state">${L('正在读取最新曲目信息…', 'Loading latest track details…')}</div>`);
     let track = summaryTrack;
     try {
       const res = await api(`/api/catalog/tracks/${encodeURIComponent(summaryTrack.id)}`);
@@ -299,50 +309,50 @@ export function createCatalogController(app) {
     let albumTouched = false;
     const gain = track.trackGainDb ?? track.loudness?.trackGainDb;
 
-    app.openDialog(isExternal ? '编辑三方已入库曲目' : '编辑本地曲目', `
+    app.openDialog(isExternal ? L('编辑三方已入库曲目', 'Edit External Track') : L('编辑本地曲目', 'Edit Local Track'), `
       <div class="dialog-entity-head" title="${esc(track.id)}">
-        ${coverThumbHtml({ src: coverSrc(track.coverUrl), id: track.id, attr: 'data-dlg-play', title: '点击试听' })}
+        ${coverThumbHtml({ src: coverSrc(track.coverUrl), id: track.id, attr: 'data-dlg-play', title: L('点击试听', 'Click to preview') })}
         <div style="min-width:0;flex:1">
           <div class="track-title">${esc(track.title)} ${sourceBadgeHtml(track.source)}</div>
-          <div class="track-sub">${esc(track.artist || '未知歌手')}</div>
+          <div class="track-sub">${esc(track.artist || L('未知歌手', 'Unknown Artist'))}</div>
         </div>
       </div>
       <form id="single-edit-form" class="form-stack">
-        <div class="field"><span>封面</span><div id="track-cover-field"></div></div>
-        <label class="field"><span>歌名</span><input name="title" value="${esc(track.title)}" required /></label>
-        <div class="field"><span>关联歌手（支持多歌手与排序）</span><div id="track-artist-picker"></div></div>
-        <div class="field"><span>关联专辑</span><div id="track-album-picker"></div></div>
+        <div class="field"><span>${L('封面', 'Cover')}</span><div id="track-cover-field"></div></div>
+        <label class="field"><span>${L('歌名', 'Title')}</span><input name="title" value="${esc(track.title)}" required /></label>
+        <div class="field"><span>${L('关联歌手（支持多歌手与排序）', 'Artists (supports multiple & ordering)')}</span><div id="track-artist-picker"></div></div>
+        <div class="field"><span>${L('关联专辑', 'Album')}</span><div id="track-album-picker"></div></div>
         ${isExternal ? `
           <div class="readonly-box" style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap">
-            <span>已入库三方曲目支持修改歌名、歌手、专辑、语种与封面；跨源同名歌手可在「歌手」页归并。</span>
-            <button type="button" id="dlg-go-artists" class="btn btn-sm">前往歌手页 →</button>
+            <span>${L('已入库三方曲目支持修改歌名、歌手、专辑、语种与封面；跨源同名歌手可在「歌手」页归并。', 'Cataloged external tracks support editing title, artists, album, language, and cover; merge cross-source artists on the Artists tab.')}</span>
+            <button type="button" id="dlg-go-artists" class="btn btn-sm">${L('前往歌手页 →', 'Go to Artists →')}</button>
           </div>
-          <label class="field"><span>语种</span>${langSelectHtml('language', track.language || '')}</label>
+          <label class="field"><span>${L('语种', 'Language')}</span>${langSelectHtml('language', track.language || '')}</label>
         ` : `
           <div class="form-row-2">
-            <label class="field"><span>语种</span>${langSelectHtml('language', track.language || '')}</label>
-            <label class="field"><span>时长（秒）</span><input name="duration" type="number" min="0" value="${esc(track.duration ?? '')}" /></label>
+            <label class="field"><span>${L('语种', 'Language')}</span>${langSelectHtml('language', track.language || '')}</label>
+            <label class="field"><span>${L('时长（秒）', 'Duration (sec)')}</span><input name="duration" type="number" min="0" value="${esc(track.duration ?? '')}" /></label>
           </div>
           <div class="form-row-2">
-            <label class="field"><span>轨号（Track）</span><input name="trackNumber" type="number" min="1" value="${esc(track.trackNumber ?? '')}" placeholder="可选" /></label>
-            <label class="field"><span>碟号（Disc）</span><input name="discNumber" type="number" min="1" value="${esc(track.discNumber ?? '')}" placeholder="可选" /></label>
+            <label class="field"><span>${L('轨号（Track）', 'Track #')}</span><input name="trackNumber" type="number" min="1" value="${esc(track.trackNumber ?? '')}" placeholder="${esc(L('可选', 'Optional'))}" /></label>
+            <label class="field"><span>${L('碟号（Disc）', 'Disc #')}</span><input name="discNumber" type="number" min="1" value="${esc(track.discNumber ?? '')}" placeholder="${esc(L('可选', 'Optional'))}" /></label>
           </div>
           <div class="modal-section">
-            <div class="modal-section-title">本地音频维护（当前响度：<strong id="dlg-loudness-val">${gain != null ? `${Number(gain).toFixed(1)} dB` : '未测算'}</strong>）</div>
+            <div class="modal-section-title">${L('本地音频维护（当前响度：', 'Local Audio Maintenance (Loudness: ')}<strong id="dlg-loudness-val">${gain != null ? `${Number(gain).toFixed(1)} dB` : L('未测算', 'Unmeasured')}</strong>${L('）', ')')}</div>
             <div class="row-actions">
               <label class="btn btn-sm cover-upload-label">
-                替换音频文件
+                ${L('替换音频文件', 'Replace Audio File')}
                 <input type="file" id="replace-audio-input" accept="audio/*,.mp3,.flac,.wav,.ogg,.m4a,.aac,.wma" class="hidden" />
               </label>
-              <button type="button" id="single-loudness-btn" class="btn btn-sm">立即测算响度</button>
+              <button type="button" id="single-loudness-btn" class="btn btn-sm">${L('立即测算响度', 'Measure Loudness')}</button>
             </div>
           </div>
         `}
         <div class="form-actions" style="justify-content:space-between;margin-top:8px">
-          <button type="button" id="single-delete-btn" class="btn btn-danger">${isExternal ? '移出曲库' : '删除曲目'}</button>
+          <button type="button" id="single-delete-btn" class="btn btn-danger">${isExternal ? L('移出曲库', 'Remove from Catalog') : L('删除曲目', 'Delete Track')}</button>
           <div class="row-actions">
-            <button type="button" id="single-cancel-btn" class="btn">取消</button>
-            <button type="submit" class="btn btn-primary">保存修改</button>
+            <button type="button" id="single-cancel-btn" class="btn">${L('取消', 'Cancel')}</button>
+            <button type="submit" class="btn btn-primary">${L('保存修改', 'Save Changes')}</button>
           </div>
         </div>
       </form>
@@ -372,7 +382,7 @@ export function createCatalogController(app) {
       kind: 'album',
       source: 'all',
       initial: selectedAlbum,
-      placeholder: '搜索专辑或输入新本地专辑名快建…',
+      placeholder: L('搜索专辑或输入新本地专辑名快建…', 'Search albums or type a new local album name…'),
       onChange: (alb) => {
         selectedAlbum = alb;
         albumTouched = (alb?.id || null) !== initialAlbumId;
@@ -383,9 +393,15 @@ export function createCatalogController(app) {
       document.getElementById('replace-audio-input')?.addEventListener('change', async (e) => {
         const file = e.target.files?.[0];
         if (!file) return;
-        if (!confirm(`确定用「${file.name}」替换当前歌曲音频？\n歌曲 ID 与歌单引用将保留，旧 R2 文件不会立即删除。`)) return;
+        if (!await confirmDialog({
+          title: L('替换歌曲音频', 'Replace Track Audio'),
+          message: L(
+            `确定用「${file.name}」替换当前歌曲音频？\n歌曲 ID 与歌单引用将保留，旧 R2 文件不会立即删除。`,
+            `Replace current audio with "${file.name}"?\nTrack ID and playlist references are preserved; old R2 files are not deleted immediately.`,
+          ),
+        })) return;
         try {
-          toast('正在上传并替换音频…');
+          toast(L('正在上传并替换音频…', 'Uploading replacement audio…'));
           const res = await apiUpload(`/api/catalog/tracks/${encodeURIComponent(track.id)}/replace-audio`, file, {
             'X-File-Name': encodeURIComponent(file.name),
             'X-Expected-Updated-At': track.updatedAt || '',
@@ -397,15 +413,15 @@ export function createCatalogController(app) {
             if (document.getElementById('cat-content')) renderTracksBody();
           }
           const lv = document.getElementById('dlg-loudness-val');
-          if (lv) lv.textContent = '未测算（已替换音频）';
-          toast('音频替换成功，旧响度已重置。');
+          if (lv) lv.textContent = L('未测算（已替换音频）', 'Unmeasured (audio replaced)');
+          toast(L('音频替换成功，旧响度已重置。', 'Audio replaced; previous loudness reset.'));
           if (onSaved) onSaved();
         } catch (err) { toast(err.message, 'error'); }
       });
       document.getElementById('single-loudness-btn')?.addEventListener('click', async (e) => {
         const btn = e.currentTarget;
         btn.disabled = true;
-        btn.textContent = '测算中…';
+        btn.textContent = L('测算中…', 'Measuring…');
         try {
           const res = await api(`/api/loudness/track/${encodeURIComponent(track.id)}`, { method: 'POST', body: {} });
           const valText = `${Number(res.trackGainDb).toFixed(1)} dB`;
@@ -416,12 +432,12 @@ export function createCatalogController(app) {
             state.tracks[idx] = { ...state.tracks[idx], trackGainDb: res.trackGainDb };
             if (document.getElementById('cat-content')) renderTracksBody();
           }
-          toast(`响度已更新：${valText}`);
+          toast(L(`响度已更新：${valText}`, `Loudness updated: ${valText}`));
         } catch (err) {
           toast(err.message, 'error');
         } finally {
           btn.disabled = false;
-          btn.textContent = '立即测算响度';
+          btn.textContent = L('立即测算响度', 'Measure Loudness');
         }
       });
     }
@@ -456,23 +472,33 @@ export function createCatalogController(app) {
         const res = await api(`/api/catalog/tracks/${encodeURIComponent(track.id)}`, { method: 'PUT', body });
         const idx = state.tracks.findIndex((t) => t.id === track.id);
         if (idx >= 0 && res.track) state.tracks[idx] = res.track;
-        toast('已保存曲目信息。');
+        toast(L('已保存曲目信息。', 'Track saved.'));
         app.closeDialog();
         if (document.getElementById('cat-content')) renderTracksBody();
         if (onSaved) onSaved();
       } catch (err) { toast(err.message, 'error'); }
     });
     document.getElementById('single-delete-btn')?.addEventListener('click', async () => {
-      const label = isExternal
-        ? `将三方曲目「${track.title}」移出曲库（将撤销手动修改，不影响歌单与收藏）`
-        : `永久删除本地曲目「${track.title}」（已被歌单或历史引用的曲目会被保护拒绝）`;
-      if (!confirm(`确定${label}？`)) return;
+      const msg = isExternal
+        ? L(
+          `确定将三方曲目「${track.title}」移出曲库（将撤销手动修改，不影响歌单与收藏）？`,
+          `Remove external track "${track.title}" from catalog? Manual edits will be discarded; playlists and favorites are unaffected.`,
+        )
+        : L(
+          `确定永久删除本地曲目「${track.title}」（已被歌单或历史引用的曲目会被保护拒绝）？`,
+          `Permanently delete local track "${track.title}"? Tracks referenced by playlists or history are protected.`,
+        );
+      if (!await confirmDialog({
+        title: isExternal ? L('移出曲库', 'Remove from Catalog') : L('删除曲目', 'Delete Track'),
+        message: msg,
+        danger: true,
+      })) return;
       try {
         await api(`/api/catalog/tracks/${encodeURIComponent(track.id)}`, {
           method: 'DELETE',
           body: { expectedUpdatedAt: track.updatedAt },
         });
-        toast(isExternal ? '已移出曲库。' : '已删除曲目。');
+        toast(isExternal ? L('已移出曲库。', 'Removed from catalog.') : L('已删除曲目。', 'Track deleted.'));
         app.closeDialog();
         if (state.tracksLoaded) await loadTracks();
         if (onSaved) onSaved();
@@ -484,29 +510,30 @@ export function createCatalogController(app) {
     const main = document.getElementById('main-content');
     main.innerHTML = `
       ${renderCatalogTabs('tracks', `
-        <button type="button" id="cat-refresh-btn" class="btn btn-sm">刷新</button>
-        <button type="button" id="cat-loudness-btn" class="btn btn-sm">批量补算响度</button>
-        <button type="button" id="cat-reconcile-btn" class="btn btn-sm">元数据核验</button>
-        <a id="cat-export-csv" class="btn btn-sm" href="${esc(buildExportHref())}">导出 CSV</a>
+        <button type="button" id="cat-refresh-btn" class="btn btn-sm">${L('刷新', 'Refresh')}</button>
+        <button type="button" id="cat-loudness-btn" class="btn btn-sm">${L('批量补算响度', 'Backfill Loudness')}</button>
+        <button type="button" id="cat-reconcile-btn" class="btn btn-sm">${L('元数据核验', 'Reconcile Metadata')}</button>
+        <a id="cat-export-csv" class="btn btn-sm" href="${esc(buildExportHref())}">${L('导出 CSV', 'Export CSV')}</a>
       `)}
       <div class="toolbar-stack">
         <div class="toolbar-row">
-          <input id="cat-search" class="search-input search-input-full" type="search" placeholder="搜索歌名、歌手、专辑..." value="${esc(state.q)}" />
+          <input id="cat-search" class="search-input search-input-full" type="search" placeholder="${esc(L('搜索歌名、歌手、专辑...', 'Search title, artist, album...'))}" value="${esc(state.q)}" />
         </div>
         <div class="toolbar-row">
-          <div class="segmented" role="tablist" aria-label="来源筛选">
-            <button type="button" class="seg-btn ${state.source === 'all' && !state.missingLoudnessOnly ? 'active' : ''}" data-source="all">全部${state.allTotal != null ? ` (${state.allTotal})` : ''}</button>
-            ${getSources().map((s) => `<button type="button" class="seg-btn ${state.source === s.id && !state.missingLoudnessOnly ? 'active' : ''}" data-source="${esc(s.id)}">${esc(sourceLabel(s.id))}${s.enabled === false ? '（已停用）' : ''}</button>`).join('')}
+          <div class="segmented" role="tablist" aria-label="${esc(L('来源筛选', 'Filter by source'))}">
+            <button type="button" class="seg-btn ${state.source === 'all' && !state.missingLoudnessOnly ? 'active' : ''}" data-source="all">${L('全部', 'All')}${state.allTotal != null ? ` (${state.allTotal})` : ''}</button>
+            ${getSources().map((s) => `<button type="button" class="seg-btn ${state.source === s.id && !state.missingLoudnessOnly ? 'active' : ''}" data-source="${esc(s.id)}">${esc(sourceLabel(s.id))}${s.enabled === false ? L('（已停用）', ' (Disabled)') : ''}</button>`).join('')}
           </div>
-          <select id="cat-lang-filter" class="btn btn-sm" aria-label="语种筛选">
-            <option value="" ${state.language === '' ? 'selected' : ''}>全部语种</option>
-            <option value="__unset__" ${state.language === '__unset__' ? 'selected' : ''}>未标记语种</option>
-            ${LANG_OPTIONS.filter(([v]) => v).map(([v, l]) => `<option value="${esc(v)}" ${state.language === v ? 'selected' : ''}>${esc(l)}</option>`).join('')}
+          <select id="cat-lang-filter" class="btn btn-sm" aria-label="${esc(L('语种筛选', 'Filter by language'))}">
+            <option value="" ${state.language === '' ? 'selected' : ''}>${L('全部语种', 'All Languages')}</option>
+            <option value="__unset__" ${state.language === '__unset__' ? 'selected' : ''}>${L('未标记语种', 'Untagged')}</option>
+            ${getLangOptions().filter(([v]) => v).map(([v, l]) => `<option value="${esc(v)}" ${state.language === v ? 'selected' : ''}>${esc(l)}</option>`).join('')}
           </select>
           <label class="check-row" style="margin-left:4px">
             <input type="checkbox" id="cat-missing-loudness" ${state.missingLoudnessOnly ? 'checked' : ''} />
-            <span>仅看缺响度（本地）</span>
+            <span>${L('仅看缺响度（本地）', 'Missing loudness only (Local)')}</span>
           </label>
+          <button type="button" id="cat-cols-btn" class="btn btn-sm" style="margin-left:auto">${L('列设置', 'Columns')}</button>
         </div>
       </div>
       <div id="cat-content"></div>
@@ -553,15 +580,79 @@ export function createCatalogController(app) {
     document.getElementById('cat-refresh-btn')?.addEventListener('click', () => {
       loadTracks({ keepSelection: true }).catch((err) => toast(err.message, 'error'));
     });
+    document.getElementById('cat-cols-btn')?.addEventListener('click', () => trackCols.openConfigDialog(app, renderTracksBody));
     document.getElementById('cat-loudness-btn')?.addEventListener('click', openLoudnessBackfillDialog);
     document.getElementById('cat-reconcile-btn')?.addEventListener('click', async () => {
       try {
         await api('/api/catalog/reconcile', { method: 'POST', body: { full: true, recoverSource: true } });
-        toast('已启动全量元数据核验与补全任务，可在左下角任务队列查看进度。');
+        toast(L('已启动全量元数据核验与补全任务，可在左下角任务队列查看进度。', 'Full metadata reconciliation started. Check Task Queue for progress.'));
         app.refreshTasks();
       } catch (err) { toast(err.message, 'error'); }
     });
   }
+
+  const trackCols = createTableColumns('catalog-tracks', [
+    {
+      id: 'track',
+      label: () => L('曲目（点击封面试听）', 'Track (click cover to preview)'),
+      width: 280,
+      minWidth: 160,
+      locked: true,
+      render: (t) => {
+        const avail = typeof t.availability === 'object' ? t.availability?.status : t.availability;
+        return `
+          <div class="track-cell">
+            ${coverThumbHtml({ src: coverSrc(t.coverUrl), id: t.id, attr: 'data-dbl-play' })}
+            <div class="track-cell-text">
+              <div class="track-title" title="${esc(t.title)}">${esc(t.title)}</div>
+              <div class="track-sub" title="${esc(t.artist || L('未知歌手', 'Unknown Artist'))}">${esc(t.artist || L('未知歌手', 'Unknown Artist'))}${avail && avail !== 'available' ? ` <span class="source-pill warn" title="${esc(L('该音源当前不可用，曲库数据仍保留', 'This source is currently unavailable; catalog data is preserved'))}">${esc(availabilityLabel(avail))}</span>` : ''}</div>
+            </div>
+          </div>`;
+      },
+    },
+    {
+      id: 'source',
+      label: () => L('来源', 'Source'),
+      width: 78,
+      minWidth: 60,
+      cellClass: 'nowrap-cell',
+      render: (t) => sourceBadgeHtml(t.source),
+    },
+    {
+      id: 'album',
+      label: () => L('专辑', 'Album'),
+      width: 160,
+      minWidth: 80,
+      render: (t) => `<span title="${esc(t.album || '')}">${esc(t.album || '—')}</span>`,
+    },
+    {
+      id: 'language',
+      label: () => L('语种', 'Language'),
+      width: 76,
+      minWidth: 56,
+      cellClass: 'nowrap-cell',
+      render: (t) => esc(langLabel(t.language)),
+    },
+    {
+      id: 'duration',
+      label: () => L('时长', 'Duration'),
+      width: 72,
+      minWidth: 56,
+      align: 'right',
+      render: (t) => formatDuration(t.duration),
+    },
+    {
+      id: 'loudness',
+      label: () => L('响度', 'Loudness'),
+      width: 84,
+      minWidth: 64,
+      align: 'right',
+      render: (t) => {
+        const gain = t.trackGainDb ?? t.loudness?.trackGainDb;
+        return gain != null ? `${Number(gain).toFixed(1)} dB` : '—';
+      },
+    },
+  ]);
 
   function renderTracksBody() {
     const box = document.getElementById('cat-content');
@@ -569,74 +660,51 @@ export function createCatalogController(app) {
     const rows = state.tracks;
     const selectedCount = state.selectedIds.size;
     const totalPages = state.total > 0 ? Math.max(1, Math.ceil(state.total / state.pageSize)) : null;
+    const checkAllHtml = `<input type="checkbox" id="cat-check-all" ${rows.length && selectedCount === rows.length ? 'checked' : ''} />`;
 
     box.innerHTML = `
       <div class="table-wrap">
-        <table class="data-table">
-          <thead>
-            <tr>
-              <th style="width:34px"><input type="checkbox" id="cat-check-all" ${rows.length && selectedCount === rows.length ? 'checked' : ''} /></th>
-              <th>曲目（点击封面试听）</th>
-              <th>来源</th>
-              <th>专辑</th>
-              <th>语种</th>
-              <th class="num-cell">时长</th>
-              <th class="num-cell">响度</th>
-              <th style="width:72px"></th>
-            </tr>
-          </thead>
+        <table class="data-table data-table-resizable" id="cat-tracks-table">
+          ${trackCols.renderColGroup({ hasCheck: true, actionWidth: 74 })}
+          <thead>${trackCols.renderHeaderCells({ checkAllHtml, actionWidth: 74 })}</thead>
           <tbody>
             ${rows.length ? rows.map((t) => {
               const checked = state.selectedIds.has(t.id);
-              const gain = t.trackGainDb ?? t.loudness?.trackGainDb;
-              const avail = typeof t.availability === 'object' ? t.availability?.status : t.availability;
               return `
                 <tr data-track-id="${esc(t.id)}" class="${checked ? 'selected' : ''}">
                   <td><input type="checkbox" class="row-check" data-id="${esc(t.id)}" ${checked ? 'checked' : ''} /></td>
-                  <td>
-                    <div class="track-cell">
-                      ${coverThumbHtml({ src: coverSrc(t.coverUrl), id: t.id, attr: 'data-dbl-play' })}
-                      <div style="min-width:0">
-                        <div class="track-title">${esc(t.title)}</div>
-                        <div class="track-sub">${esc(t.artist || '未知歌手')}${avail && avail !== 'available' ? ` <span class="source-pill warn" title="该音源当前不可用，曲库数据仍保留">${esc(availabilityLabel(avail))}</span>` : ''}</div>
-                      </div>
-                    </div>
-                  </td>
-                  <td class="nowrap-cell">${sourceBadgeHtml(t.source)}</td>
-                  <td class="album-cell" title="${esc(t.album || '')}">${esc(t.album || '—')}</td>
-                  <td class="nowrap-cell">${esc(langLabel(t.language))}</td>
-                  <td class="num-cell">${formatDuration(t.duration)}</td>
-                  <td class="num-cell">${gain != null ? `${Number(gain).toFixed(1)} dB` : '—'}</td>
-                  <td class="nowrap-cell"><button type="button" class="btn btn-sm edit-track-btn" data-id="${esc(t.id)}">编辑</button></td>
+                  ${trackCols.renderRowCells(t)}
+                  <td class="sticky-col"><button type="button" class="btn btn-sm edit-track-btn" data-id="${esc(t.id)}">${L('编辑', 'Edit')}</button></td>
                 </tr>`;
-            }).join('') : '<tr><td colspan="8" class="empty-state">暂无匹配曲目</td></tr>'}
+            }).join('') : `<tr><td colspan="${trackCols.totalColSpan({ hasCheck: true, hasAction: true })}" class="empty-state">${L('暂无匹配曲目', 'No matching tracks')}</td></tr>`}
           </tbody>
         </table>
       </div>
 
       <div class="pagination-bar">
-        <span class="track-sub">当前筛选共 ${state.total} 首 · 本页显示 ${rows.length} 首</span>
+        <span class="track-sub">${L(`当前筛选共 ${state.total} 首 · 本页显示 ${rows.length} 首`, `${state.total} tracks matched · Showing ${rows.length}`)}</span>
         <div class="pagination-controls">
-          <select id="cat-page-size" class="btn btn-sm" aria-label="每页数量">
-            ${[25, 50, 100].map((n) => `<option value="${n}" ${state.pageSize === n ? 'selected' : ''}>${n} 条/页</option>`).join('')}
+          <select id="cat-page-size" class="btn btn-sm" aria-label="${esc(L('每页数量', 'Items per page'))}">
+            ${[25, 50, 100].map((n) => `<option value="${n}" ${state.pageSize === n ? 'selected' : ''}>${L(`${n} 条/页`, `${n} / page`)}</option>`).join('')}
           </select>
-          <button type="button" id="cat-prev-page" class="btn btn-sm" ${state.pageIndex === 0 ? 'disabled' : ''}>上一页</button>
-          <span class="page-indicator">第 ${state.pageIndex + 1}${totalPages ? ` / ${totalPages}` : ''} 页</span>
-          <button type="button" id="cat-next-page" class="btn btn-sm" ${state.nextCursor ? '' : 'disabled'}>下一页</button>
+          <button type="button" id="cat-prev-page" class="btn btn-sm" ${state.pageIndex === 0 ? 'disabled' : ''}>${L('上一页', 'Prev')}</button>
+          <span class="page-indicator">${L(`第 ${state.pageIndex + 1}${totalPages ? ` / ${totalPages}` : ''} 页`, `Page ${state.pageIndex + 1}${totalPages ? ` / ${totalPages}` : ''}`)}</span>
+          <button type="button" id="cat-next-page" class="btn btn-sm" ${state.nextCursor ? '' : 'disabled'}>${L('下一页', 'Next')}</button>
         </div>
       </div>
 
       ${selectedCount ? `
         <div class="batch-bar">
-          <span>已选择 <strong>${selectedCount}</strong> 首曲目</span>
+          <span>${L(`已选择 <strong>${selectedCount}</strong> 首曲目`, `<strong>${selectedCount}</strong> tracks selected`)}</span>
           <div class="row-actions">
-            <button type="button" id="cat-clear-sel" class="btn btn-sm">取消选择</button>
-            <button type="button" id="cat-ai-lang-btn" class="btn btn-sm">AI 判语种</button>
-            <button type="button" id="cat-open-batch" class="btn btn-primary btn-sm">批量编辑 / 删除</button>
+            <button type="button" id="cat-clear-sel" class="btn btn-sm">${L('取消选择', 'Clear')}</button>
+            <button type="button" id="cat-ai-lang-btn" class="btn btn-sm">${L('AI 判语种', 'AI Detect Language')}</button>
+            <button type="button" id="cat-open-batch" class="btn btn-primary btn-sm">${L('批量编辑 / 删除', 'Batch Edit / Delete')}</button>
           </div>
         </div>` : ''}
     `;
 
+    trackCols.bindResize(document.getElementById('cat-tracks-table'));
     document.getElementById('cat-page-size')?.addEventListener('change', (e) => {
       state.pageSize = Number(e.target.value);
       loadTracks({ resetPage: true }).catch((err) => toast(err.message, 'error'));
@@ -685,7 +753,10 @@ export function createCatalogController(app) {
             ok += Number(res.succeeded || 0);
             fail += Number(res.failed || 0);
           }
-          toast(`AI 语种写入完成：成功 ${ok} 首${fail ? `，失败 ${fail} 首` : ''}。`);
+          toast(L(
+            `AI 语种写入完成：成功 ${ok} 首${fail ? `，失败 ${fail} 首` : ''}。`,
+            `AI language tags saved: ${ok} succeeded${fail ? `, ${fail} failed` : ''}.`,
+          ));
           await loadTracks();
         },
       });

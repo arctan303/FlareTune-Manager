@@ -1,7 +1,12 @@
-import { api, coverSrc, esc, formatDuration, setCsrf, setSourceRegistry, sourceShortLabel, toast } from './api.js';
+import { api, confirmDialog, coverSrc, esc, formatDuration, setCsrf, setSourceRegistry, sourceShortLabel, toast, withBusy } from './api.js';
+import { L, applyStaticI18n, getLang, onLangChange, toggleLang } from './i18n.js';
+import { hydrateTableColumns } from './table-columns.js';
 import { createCatalogController } from './catalog.js';
 import { createOpsController } from './ops.js';
 import { createSettingsController } from './settings.js';
+
+applyStaticI18n();
+document.getElementById('gate-lang-btn')?.addEventListener('click', () => toggleLang());
 
 let appState = {
   loggedIn: false,
@@ -12,14 +17,17 @@ let appState = {
   activeInstance: null,
   lastInstanceId: null,
   tasks: [],
+  updateInfo: null,
 };
 let currentView = 'catalog';
+let lastNonSettingsView = 'catalog';
+let currentSettingsTab = 'current';
 let taskPollTimer = null;
 let autoConnectAttempted = false;
 let skipAutoConnect = false;
 let prevRunningTaskIds = new Set();
 
-// Theme
+// Theme & Sidebar collapse
 const savedTheme = localStorage.getItem('ft_manager_theme') || (matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light');
 document.documentElement.dataset.theme = savedTheme;
 function toggleTheme() {
@@ -28,16 +36,29 @@ function toggleTheme() {
   localStorage.setItem('ft_manager_theme', next);
 }
 
+const shellEl = document.getElementById('shell');
+if (localStorage.getItem('ft_manager_sidebar_collapsed') === '1') {
+  shellEl?.classList.add('sidebar-collapsed');
+}
+document.getElementById('sidebar-collapse-btn')?.addEventListener('click', () => {
+  const collapsed = shellEl?.classList.toggle('sidebar-collapsed');
+  try { localStorage.setItem('ft_manager_sidebar_collapsed', collapsed ? '1' : '0'); } catch { /* ignore */ }
+});
+
 // Centered Dialog helpers
 function openDialog(title, html, opts = {}) {
   document.getElementById('modal-title').textContent = title;
   document.getElementById('modal-body').innerHTML = html;
-  const panel = document.querySelector('#modal-backdrop .modal-panel');
+  const backdrop = document.getElementById('modal-backdrop');
+  const panel = backdrop?.querySelector('.modal-panel');
   panel?.classList.toggle('modal-lg', opts.size === 'lg');
-  document.getElementById('modal-backdrop').classList.remove('hidden');
+  backdrop?.classList.add('is-open');
+  backdrop?.setAttribute('aria-hidden', 'false');
 }
 function closeDialog() {
-  document.getElementById('modal-backdrop').classList.add('hidden');
+  const backdrop = document.getElementById('modal-backdrop');
+  backdrop?.classList.remove('is-open');
+  backdrop?.setAttribute('aria-hidden', 'true');
 }
 document.getElementById('modal-close-btn')?.addEventListener('click', closeDialog);
 document.getElementById('modal-backdrop')?.addEventListener('click', (e) => {
@@ -59,10 +80,11 @@ const volInput = document.getElementById('player-volume');
 audioEl.volume = Number(volInput.value);
 
 function startPlayback({ url, title, artist, source, coverUrl }) {
-  playerBar.classList.remove('hidden');
+  playerBar.classList.add('is-open');
+  playerBar.setAttribute('aria-hidden', 'false');
   document.body.classList.add('player-open');
-  document.getElementById('player-title').textContent = title || '未命名曲目';
-  document.getElementById('player-artist').textContent = artist || '未知歌手';
+  document.getElementById('player-title').textContent = title || L('未命名曲目', 'Untitled Track');
+  document.getElementById('player-artist').textContent = artist || L('未知歌手', 'Unknown Artist');
   const badge = document.getElementById('player-source');
   badge.textContent = sourceShortLabel(source);
   badge.className = 'source-pill';
@@ -70,15 +92,15 @@ function startPlayback({ url, title, artist, source, coverUrl }) {
   if (coverUrl) { cover.src = coverUrl; cover.classList.remove('hidden'); }
   else { cover.classList.add('hidden'); }
   audioEl.src = url;
-  audioEl.play().catch(() => toast('音频开始播放失败，请检查权限或文件格式。', 'error'));
+  audioEl.play().catch(() => toast(L('音频开始播放失败，请检查权限或文件格式。', 'Failed to start playback. Check permissions or audio format.'), 'error'));
 }
 
 playBtn?.addEventListener('click', () => {
   if (audioEl.paused) audioEl.play().catch(() => {});
   else audioEl.pause();
 });
-audioEl.addEventListener('play', () => { playBtn.textContent = '暂停'; });
-audioEl.addEventListener('pause', () => { playBtn.textContent = '播放'; });
+audioEl.addEventListener('play', () => { playBtn.textContent = L('暂停', 'Pause'); });
+audioEl.addEventListener('pause', () => { playBtn.textContent = L('播放', 'Play'); });
 audioEl.addEventListener('timeupdate', () => {
   document.getElementById('player-current').textContent = formatDuration(audioEl.currentTime);
   if (Number.isFinite(audioEl.duration) && audioEl.duration > 0) {
@@ -95,7 +117,8 @@ volInput?.addEventListener('input', () => { audioEl.volume = Number(volInput.val
 document.getElementById('player-close-btn')?.addEventListener('click', () => {
   audioEl.pause();
   audioEl.removeAttribute('src');
-  playerBar.classList.add('hidden');
+  playerBar.classList.remove('is-open');
+  playerBar.setAttribute('aria-hidden', 'true');
   document.body.classList.remove('player-open');
 });
 
@@ -113,25 +136,28 @@ function togglePopover() {
   const { instances, activeInstance } = appState;
   const isDark = document.documentElement.dataset.theme === 'dark';
   popover.innerHTML = `
-    <div class="popover-label">切换实例</div>
+    <div class="popover-label">${L('切换实例', 'Switch Instance')}</div>
     ${instances.map((inst) => `
       <button type="button" class="popover-item ${inst.id === activeInstance?.id ? 'active' : ''}" data-sw-id="${esc(inst.id)}">
         <span>${esc(inst.name)}</span>
-        <span class="track-sub">${inst.id === activeInstance?.id ? '当前' : '切换'}</span>
+        <span class="track-sub">${inst.id === activeInstance?.id ? L('当前', 'Active') : L('切换', 'Switch')}</span>
       </button>
     `).join('')}
     <div class="popover-sep"></div>
     ${!appState.loggedIn && appState.opsConnected ? `
       <button type="button" class="popover-item" id="pop-admin-login">
-        <span>登录管理员解锁曲库</span>
-        <span class="track-sub">L1</span>
+        <span>${L('登录管理员解锁曲库', 'Admin Sign In')}</span>
       </button>
     ` : ''}
     <button type="button" class="popover-item" id="pop-toggle-theme">
-      <span>外观主题</span>
-      <span class="track-sub">${isDark ? '深色 → 浅色' : '浅色 → 深色'}</span>
+      <span>${L('外观主题', 'Theme')}</span>
+      <span class="track-sub">${isDark ? L('深色 → 浅色', 'Dark → Light') : L('浅色 → 深色', 'Light → Dark')}</span>
     </button>
-    <button type="button" class="popover-item danger" id="pop-disconnect">退出 / 断开当前实例</button>
+    <button type="button" class="popover-item" id="pop-toggle-lang">
+      <span>${L('界面语言', 'Language')}</span>
+      <span class="track-sub">${getLang() === 'zh' ? '中文 → EN' : 'EN → 中文'}</span>
+    </button>
+    <button type="button" class="popover-item danger" id="pop-disconnect">${L('退出 / 断开当前实例', 'Disconnect Instance')}</button>
   `;
   popover.classList.remove('hidden');
   switcherBtn?.setAttribute('aria-expanded', 'true');
@@ -148,6 +174,10 @@ function togglePopover() {
   document.getElementById('pop-toggle-theme')?.addEventListener('click', () => {
     toggleTheme();
     closePopover();
+  });
+  document.getElementById('pop-toggle-lang')?.addEventListener('click', () => {
+    closePopover();
+    toggleLang();
   });
   document.getElementById('pop-disconnect')?.addEventListener('click', async () => {
     closePopover();
@@ -172,15 +202,22 @@ async function switchInstance(instanceId, forceSwitch = false) {
     opsCtrl.reset();
     settingsCtrl.reset();
     prevRunningTaskIds.clear();
-    toast(`已切换到实例「${res.instance.name}」`);
+    toast(L(`已切换到实例「${res.instance.name}」`, `Switched to "${res.instance.name}"`), 'success');
     await refreshState();
     await navigate('catalog');
   } catch (err) {
-    if (err.code === 'ACTIVE_TASKS' && confirm(`${err.message}\n是否强制中止任务并切换？`)) {
+    if (err.code === 'ACTIVE_TASKS' && await confirmDialog({
+      title: L('切换实例', 'Switch Instance'),
+      message: `${err.message}\n${L('是否强制中止任务并切换？', 'Cancel active tasks and switch anyway?')}`,
+      danger: true,
+    })) {
       return switchInstance(instanceId, true);
     }
     if (err.code === 'UPGRADE_REQUIRED' || err.status === 503) {
-      if (confirm(`${err.message}\n是否直接进入「运维直连模式」执行一键升级、备份或回滚？`)) {
+      if (await confirmDialog({
+        title: L('进入运维直连模式', 'Enter Ops Mode'),
+        message: `${err.message}\n${L('是否直接进入「运维直连模式」执行一键升级、备份或回滚？', 'Open Ops Mode directly for upgrade, backup, or rollback?')}`,
+      })) {
         return connectOps({ instanceId, forceSwitch: true });
       }
     }
@@ -196,12 +233,16 @@ async function connectOps(payload, targetView = 'worker') {
     opsCtrl.reset();
     settingsCtrl.reset();
     prevRunningTaskIds.clear();
-    toast(`已以运维直连模式连接「${res.instance.name}」`);
+    toast(L(`已以运维直连模式连接「${res.instance.name}」`, `Connected to "${res.instance.name}" in Ops Mode`), 'success');
     await refreshState();
     await navigate(targetView);
     return true;
   } catch (err) {
-    if (err.code === 'ACTIVE_TASKS' && confirm(`${err.message}\n是否强制中止任务并切换？`)) {
+    if (err.code === 'ACTIVE_TASKS' && await confirmDialog({
+      title: L('切换实例', 'Switch Instance'),
+      message: `${err.message}\n${L('是否强制中止任务并切换？', 'Cancel active tasks and switch anyway?')}`,
+      danger: true,
+    })) {
       return connectOps({ ...payload, forceSwitch: true }, targetView);
     }
     toast(err.message, 'error');
@@ -212,16 +253,16 @@ async function connectOps(payload, targetView = 'worker') {
 function openQuickAdminLogin() {
   const inst = appState.activeInstance;
   if (!inst) return;
-  openDialog(`管理员登录：${inst.name}`, `
+  openDialog(L(`管理员登录：${inst.name}`, `Admin Sign In: ${inst.name}`), `
     <form id="quick-admin-login-form" class="form-stack">
-      <div class="readonly-box">实例地址：<code>${esc(inst.baseUrl)}</code></div>
-      <label class="field"><span>管理员账号</span><input name="username" value="${esc(inst.username || '')}" required /></label>
-      <label class="field"><span>管理员密码（${inst.savedPassword ? '已保存，留空使用已存密码' : '必填'}）</span><input name="password" type="password" ${inst.savedPassword ? '' : 'required'} /></label>
-      <label class="check-row"><input type="checkbox" name="rememberPassword" checked /><span>保存密码至本机系统凭据库</span></label>
+      <div class="readonly-box">${L('实例地址：', 'Instance URL: ')}<code>${esc(inst.baseUrl)}</code></div>
+      <label class="field"><span>${L('管理员账号', 'Admin Username')}</span><input name="username" value="${esc(inst.username || '')}" required /></label>
+      <label class="field"><span>${L('管理员密码', 'Admin Password')}（${inst.savedPassword ? L('已保存，留空使用已存密码', 'saved, leave blank to reuse') : L('必填', 'required')}）</span><input name="password" type="password" ${inst.savedPassword ? '' : 'required'} /></label>
+      <label class="check-row"><input type="checkbox" name="rememberPassword" checked /><span>${L('保存密码至本机系统凭据库', 'Save password in system keychain')}</span></label>
       <div id="quick-login-error" class="form-error hidden"></div>
       <div class="form-actions">
-        <button type="button" id="quick-login-cancel" class="btn">取消</button>
-        <button type="submit" class="btn btn-primary">登录管理员</button>
+        <button type="button" id="quick-login-cancel" class="btn">${L('取消', 'Cancel')}</button>
+        <button type="submit" class="btn btn-primary">${L('登录管理员', 'Sign In')}</button>
       </div>
     </form>
   `);
@@ -230,29 +271,32 @@ function openQuickAdminLogin() {
     e.preventDefault();
     const errEl = document.getElementById('quick-login-error');
     errEl?.classList.add('hidden');
+    const submitBtn = e.currentTarget.querySelector('button[type="submit"]');
     const fd = new FormData(e.currentTarget);
-    try {
-      const res = await api('/api/connect', {
-        method: 'POST',
-        body: {
-          instanceId: inst.id,
-          username: String(fd.get('username') || '').trim(),
-          password: String(fd.get('password') || '') || undefined,
-          rememberPassword: fd.get('rememberPassword') === 'on',
-          forceSwitch: true,
-        },
-      });
-      setCsrf(res.csrf);
-      closeDialog();
-      toast(`已登录管理员账号，完整曲库功能已解锁。`);
-      await refreshState();
-      await navigate(currentView);
-    } catch (err) {
-      if (errEl) {
-        errEl.textContent = err.message;
-        errEl.classList.remove('hidden');
+    await withBusy(submitBtn, async () => {
+      try {
+        const res = await api('/api/connect', {
+          method: 'POST',
+          body: {
+            instanceId: inst.id,
+            username: String(fd.get('username') || '').trim(),
+            password: String(fd.get('password') || '') || undefined,
+            rememberPassword: fd.get('rememberPassword') === 'on',
+            forceSwitch: true,
+          },
+        });
+        setCsrf(res.csrf);
+        closeDialog();
+        toast(L('已登录管理员账号，完整曲库功能已解锁。', 'Signed in as admin. Full catalog unlocked.'), 'success');
+        await refreshState();
+        await navigate(currentView);
+      } catch (err) {
+        if (errEl) {
+          errEl.textContent = err.message;
+          errEl.classList.remove('hidden');
+        }
       }
-    }
+    });
   });
 }
 
@@ -261,13 +305,20 @@ const appContext = {
   currentView: () => currentView,
   openDialog,
   closeDialog,
+  confirm: confirmDialog,
   refreshState,
   refreshTasks,
   switchInstance,
   connectOps,
   openQuickAdminLogin,
   toggleTheme,
+  toggleLang,
   openSettings,
+  openUpdateDialog,
+  syncSettingsTab(tab) {
+    currentSettingsTab = tab || 'current';
+    syncSidebarActive('settings', currentSettingsTab);
+  },
   navigate,
   setHash(hash) {
     const clean = hash.startsWith('#') ? hash : `#${hash}`;
@@ -285,7 +336,7 @@ const appContext = {
   playRemoteTrack(track) {
     const url = `/api/media/track/${encodeURIComponent(track.id)}`;
     if (audioEl.src === new URL(url, location.href).href) {
-      if (audioEl.paused) audioEl.play().catch(() => toast('音频开始播放失败，请检查权限或文件格式。', 'error'));
+      if (audioEl.paused) audioEl.play().catch(() => toast(L('音频开始播放失败，请检查权限或文件格式。', 'Failed to start playback. Check permissions or audio format.'), 'error'));
       else audioEl.pause();
       return;
     }
@@ -300,7 +351,7 @@ const appContext = {
   playLocalFile(file) {
     const url = `/api/local/file/${encodeURIComponent(file.id)}/audio`;
     if (audioEl.src === new URL(url, location.href).href) {
-      if (audioEl.paused) audioEl.play().catch(() => toast('音频开始播放失败，请检查权限或文件格式。', 'error'));
+      if (audioEl.paused) audioEl.play().catch(() => toast(L('音频开始播放失败，请检查权限或文件格式。', 'Failed to start playback. Check permissions or audio format.'), 'error'));
       else audioEl.pause();
       return;
     }
@@ -318,21 +369,53 @@ const catalogCtrl = createCatalogController(appContext);
 const opsCtrl = createOpsController(appContext);
 const settingsCtrl = createSettingsController(appContext);
 
-function syncSidebarActive(view) {
-  document.querySelectorAll('.nav-item').forEach((btn) => {
-    btn.classList.toggle('active', btn.dataset.view === view);
+let prevSidebarMode = 'main';
+function syncSidebarActive(view, sub = '') {
+  const inSettings = view === 'settings';
+  const mainNav = document.getElementById('sidebar-nav-main');
+  const setNav = document.getElementById('sidebar-nav-settings');
+  const nextMode = inSettings ? 'settings' : 'main';
+  if (mainNav && setNav) {
+    mainNav.classList.toggle('hidden', inSettings);
+    setNav.classList.toggle('hidden', !inSettings);
+    if (prevSidebarMode !== nextMode) {
+      const targetNav = inSettings ? setNav : mainNav;
+      targetNav.classList.remove('sidebar-nav-enter');
+      void targetNav.offsetWidth;
+      targetNav.classList.add('sidebar-nav-enter');
+      prevSidebarMode = nextMode;
+    }
+  }
+  document.querySelectorAll('#sidebar-nav-main .nav-item').forEach((btn) => {
+    btn.classList.toggle('active', !inSettings && btn.dataset.view === view);
   });
-  document.getElementById('settings-shortcut-btn')?.classList.toggle('active', view === 'settings');
+  const activeTab = sub || currentSettingsTab || 'current';
+  document.querySelectorAll('#sidebar-nav-settings [data-settings-tab]').forEach((btn) => {
+    btn.classList.toggle('active', inSettings && btn.dataset.settingsTab === activeTab);
+  });
+  document.getElementById('settings-shortcut-btn')?.classList.toggle('active', inSettings);
   document.getElementById('sidebar-tasks-card')?.classList.toggle('active', view === 'tasks');
 }
 
+function triggerViewEnter() {
+  const main = document.getElementById('main-content');
+  if (!main) return;
+  main.classList.remove('view-enter');
+  void main.offsetWidth;
+  main.classList.add('view-enter');
+}
+
 function openSettings(tab = 'current') {
+  if (currentView !== 'settings') lastNonSettingsView = currentView || 'catalog';
   currentView = 'settings';
+  currentSettingsTab = tab || 'current';
   closeDialog();
   closePopover();
-  syncSidebarActive('settings');
-  appContext.setHash(`settings/${tab}`);
-  settingsCtrl.showSettings(tab);
+  document.getElementById('main-content')?.classList.remove('is-table-viewport');
+  syncSidebarActive('settings', currentSettingsTab);
+  appContext.setHash(`settings/${currentSettingsTab}`);
+  triggerViewEnter();
+  settingsCtrl.showSettings(currentSettingsTab);
 }
 
 function parseHashRoute() {
@@ -348,28 +431,35 @@ function parseHashRoute() {
 }
 
 async function navigate(view, sub = '') {
+  if (view !== 'settings') lastNonSettingsView = view;
+  if (view === 'settings') currentSettingsTab = sub || currentSettingsTab || 'current';
   currentView = view;
   closeDialog();
   closePopover();
-  syncSidebarActive(view);
+  syncSidebarActive(view, sub);
   appContext.setHash(sub ? `${view}/${sub}` : view);
+  const useTableViewport = Boolean(appState.loggedIn && (view === 'catalog' || view === 'ingest'));
+  document.getElementById('main-content')?.classList.toggle('is-table-viewport', useTableViewport);
+  triggerViewEnter();
   if (!appState.loggedIn && appState.opsConnected && (view === 'catalog' || view === 'ingest')) {
     const main = document.getElementById('main-content');
     main.innerHTML = `
-      <div class="page-header"><h1>${view === 'ingest' ? '批量入库' : '曲库管理'}</h1></div>
+      <div class="page-header"><h1>${view === 'ingest' ? L('批量入库', 'Batch Ingest') : L('曲库管理', 'Catalog')}</h1></div>
       <div class="section-card">
         <div class="section-card-head">
-          <h2>当前为运维直连模式（未登录 L1 管理员）</h2>
-          <span class="source-pill warn">运维直连</span>
+          <h2>${L('当前为运维直连模式（未登录管理员）', 'Ops Mode Active (Admin Not Signed In)')}</h2>
+          <span class="source-pill warn">${L('运维直连', 'Ops Mode')}</span>
         </div>
         <p class="track-sub" style="margin:0 0 14px">
-          运维直连模式可在站点 <code>503</code> / <code>upgrade_required</code> / <code>setup_required</code> / <code>recovery_required</code> 时直接完成备份、一键升级、回滚与存储巡检。
-          如需管理歌曲、歌手、专辑与批量入库，请在站点就绪后登录管理员账号。
+          ${L(
+            '运维直连模式可在站点 <code>503</code> / <code>upgrade_required</code> / <code>setup_required</code> / <code>recovery_required</code> 时直接完成备份、一键升级、回滚与存储巡检。如需管理歌曲、歌手、专辑与批量入库，请在站点就绪后登录管理员账号。',
+            'Ops Mode lets you run backups, one-click upgrades, rollbacks, and storage audits even when the site is in <code>503</code> / <code>upgrade_required</code> / <code>setup_required</code> / <code>recovery_required</code>. Sign in as admin once the site is ready to manage tracks, artists, albums, and batch ingest.',
+          )}
         </p>
-        <div class="row-actions" style="gap:8px;flex-wrap:wrap">
-          <button type="button" id="ops-mode-go-upgrade" class="btn btn-primary">前往一键升级向导 →</button>
-          <button type="button" id="ops-mode-admin-login" class="btn">登录管理员解锁曲库</button>
-          <button type="button" id="ops-mode-go-settings" class="btn">配置三层凭据</button>
+        <div class="row-actions gap-sm flex-wrap">
+          <button type="button" id="ops-mode-go-upgrade" class="btn btn-primary">${L('前往一键升级向导 →', 'Open Upgrade Wizard →')}</button>
+          <button type="button" id="ops-mode-admin-login" class="btn">${L('登录管理员解锁曲库', 'Admin Sign In')}</button>
+          <button type="button" id="ops-mode-go-settings" class="btn">${L('配置凭据', 'Configure Credentials')}</button>
         </div>
       </div>
     `;
@@ -391,10 +481,19 @@ async function navigate(view, sub = '') {
   }
 }
 
-document.querySelectorAll('.nav-item').forEach((btn) => {
+document.querySelectorAll('#sidebar-nav-main .nav-item').forEach((btn) => {
   btn.addEventListener('click', () => navigate(btn.dataset.view));
 });
-document.getElementById('settings-shortcut-btn')?.addEventListener('click', () => openSettings('current'));
+document.querySelectorAll('#sidebar-nav-settings [data-settings-tab]').forEach((btn) => {
+  btn.addEventListener('click', () => openSettings(btn.dataset.settingsTab));
+});
+document.getElementById('settings-back-btn')?.addEventListener('click', () => {
+  const fallback = (!appState.loggedIn && (lastNonSettingsView === 'catalog' || lastNonSettingsView === 'ingest'))
+    ? 'worker'
+    : (lastNonSettingsView || 'catalog');
+  navigate(fallback);
+});
+document.getElementById('settings-shortcut-btn')?.addEventListener('click', () => openSettings(currentSettingsTab || 'current'));
 document.getElementById('sidebar-tasks-card')?.addEventListener('click', () => navigate('tasks'));
 
 function updateTaskDock(tasks) {
@@ -416,9 +515,11 @@ function updateTaskDock(tasks) {
     const total = Number(active.total || 0);
     const pct = total > 0 ? Math.min(100, Math.round((done / total) * 100)) : 35;
     card.classList.add('is-running');
-    titleEl.textContent = active.title || '后台任务运行中';
-    countEl.textContent = total > 0 ? `${done}/${total}` : `${running.length} 进行中`;
-    subEl.textContent = running.length > 1 ? `另有 ${running.length - 1} 项任务排队中` : (active.logs?.at(-1)?.message || '正在处理…');
+    titleEl.textContent = active.title || L('后台任务运行中', 'Running background task');
+    countEl.textContent = total > 0 ? `${done}/${total}` : L(`${running.length} 进行中`, `${running.length} running`);
+    subEl.textContent = running.length > 1
+      ? L(`另有 ${running.length - 1} 项任务排队中`, `${running.length - 1} more queued`)
+      : (active.logs?.at(-1)?.message || L('正在处理…', 'Working…'));
     trackEl.classList.remove('hidden');
     fillEl.style.width = `${pct}%`;
     return;
@@ -428,24 +529,24 @@ function updateTaskDock(tasks) {
   if (failed.length) {
     const latestErr = failed[0];
     card.classList.add('has-error');
-    titleEl.textContent = '任务队列异常';
-    countEl.textContent = `${failed.length} 项失败`;
-    subEl.textContent = latestErr.error || `${latestErr.title} 执行失败 · 点击查看`;
+    titleEl.textContent = L('任务队列异常', 'Task Error');
+    countEl.textContent = L(`${failed.length} 项失败`, `${failed.length} failed`);
+    subEl.textContent = latestErr.error || L(`${latestErr.title} 执行失败 · 点击查看`, `${latestErr.title} failed · click to view`);
     return;
   }
 
   if (tasks.length) {
     const latest = tasks[0];
     card.classList.add('is-done');
-    titleEl.textContent = '任务队列';
-    countEl.textContent = '已完成';
-    subEl.textContent = latest.title || '最近任务已完成';
+    titleEl.textContent = L('任务队列', 'Task Queue');
+    countEl.textContent = L('已完成', 'Done');
+    subEl.textContent = latest.title || L('最近任务已完成', 'Latest task finished');
     return;
   }
 
-  titleEl.textContent = '任务队列';
-  countEl.textContent = '空闲';
-  subEl.textContent = '暂无后台任务';
+  titleEl.textContent = L('任务队列', 'Task Queue');
+  countEl.textContent = L('空闲', 'Idle');
+  subEl.textContent = L('暂无后台任务', 'No background tasks');
   card.classList.add('is-idle');
 }
 
@@ -465,7 +566,7 @@ async function refreshTasks() {
 
     for (const task of justFinished) {
       if (task.status === 'completed') {
-        toast(`后台任务已完成：${task.title}`);
+        toast(L(`后台任务已完成：${task.title}`, `Task completed: ${task.title}`), 'success');
         if (currentView === 'db' && ['d1-backup', 'd1-migrate', 'backup', 'db-migrate', 'site-upgrade'].includes(task.kind)) {
           opsCtrl.showDbMaintenance({ silent: true }).catch(() => {});
         } else if (currentView === 'worker' && ['site-upgrade', 'migrate-artist-photos'].includes(task.kind)) {
@@ -476,7 +577,7 @@ async function refreshTasks() {
           opsCtrl.onRecoverCompleted();
         }
       } else if (task.status === 'failed') {
-        toast(`后台任务失败：${task.title}`, 'error');
+        toast(L(`后台任务失败：${task.title}`, `Task failed: ${task.title}`), 'error');
         if (currentView === 'worker' && ['site-upgrade', 'migrate-artist-photos'].includes(task.kind)) {
           opsCtrl.syncUpgradeTask?.(list);
         }
@@ -494,7 +595,7 @@ document.getElementById('gate-ops-btn')?.addEventListener('click', async () => {
   const baseUrl = String(fd.get('baseUrl') || '').trim();
   const username = String(fd.get('username') || '').trim();
   if (!name || !baseUrl) {
-    errBox.textContent = '运维直连模式至少需要填写「站点备注名」和「站点网址」。';
+    errBox.textContent = L('运维直连模式至少需要填写「站点备注名」和「站点网址」。', 'Ops Mode requires at least Instance Name and Instance URL.');
     errBox.classList.remove('hidden');
     return;
   }
@@ -511,41 +612,47 @@ document.getElementById('gate-connect-form')?.addEventListener('submit', async (
   const username = String(fd.get('username') || '').trim();
   const password = String(fd.get('password') || '');
   if (!username || !password) {
-    errBox.textContent = '管理员登录需要填写用户名和密码；若站点当前不可登录，请点击左侧「仅运维 / 升级直连」。';
+    errBox.textContent = L(
+      '管理员登录需要填写用户名和密码；若站点当前不可登录，请点击左侧「仅运维 / 升级直连」。',
+      'Username and password are required for Admin Sign In. If the site cannot be signed into right now, use "Ops / Upgrade Mode".',
+    );
     errBox.classList.remove('hidden');
     return;
   }
-  try {
-    const res = await api('/api/connect', {
-      method: 'POST',
-      body: {
-        name,
-        baseUrl,
-        username,
-        password,
-        rememberPassword: fd.get('rememberPassword') === 'on',
-      },
-    });
-    setCsrf(res.csrf);
-    toast(`已连接到实例「${res.instance.name}」`);
-    await refreshState();
-    await navigate('catalog');
-  } catch (err) {
-    errBox.innerHTML = `
-      <div>${esc(err.message)}</div>
-      <div style="margin-top:8px">
-        <button type="button" id="gate-err-ops-fallback" class="btn btn-sm">进入运维直连模式（执行升级 / 备份 / 回滚）</button>
-      </div>
-    `;
-    errBox.classList.remove('hidden');
-    document.getElementById('gate-err-ops-fallback')?.addEventListener('click', () => {
-      connectOps({ name, baseUrl, username }, 'worker');
-    });
-  }
+  await withBusy(document.getElementById('gate-submit-btn'), async () => {
+    try {
+      const res = await api('/api/connect', {
+        method: 'POST',
+        body: {
+          name,
+          baseUrl,
+          username,
+          password,
+          rememberPassword: fd.get('rememberPassword') === 'on',
+        },
+      });
+      setCsrf(res.csrf);
+      toast(L(`已连接到实例「${res.instance.name}」`, `Connected to "${res.instance.name}"`), 'success');
+      await refreshState();
+      await navigate('catalog');
+    } catch (err) {
+      errBox.innerHTML = `
+        <div>${esc(err.message)}</div>
+        <div style="margin-top:8px">
+          <button type="button" id="gate-err-ops-fallback" class="btn btn-sm">${L('进入运维直连模式（执行升级 / 备份 / 回滚）', 'Enter Ops Mode (Upgrade / Backup / Rollback)')}</button>
+        </div>
+      `;
+      errBox.classList.remove('hidden');
+      document.getElementById('gate-err-ops-fallback')?.addEventListener('click', () => {
+        connectOps({ name, baseUrl, username }, 'worker');
+      });
+    }
+  });
 });
 
 async function refreshState() {
   const data = await api('/api/state');
+  hydrateTableColumns(data.uiPrefs?.tableColumns);
   if (data.loggedIn) {
     try {
       const srcRes = await api('/api/catalog/sources');
@@ -560,7 +667,7 @@ async function refreshState() {
   }
   appState = { ...appState, ...data };
   setCsrf(data.csrf);
-  document.getElementById('version-badge').textContent = data.version || '1.1.0';
+  syncVersionBadge();
 
   const gate = document.getElementById('connect-gate');
   const shell = document.getElementById('shell');
@@ -570,29 +677,18 @@ async function refreshState() {
     shell.classList.add('hidden');
     clearInterval(taskPollTimer);
     taskPollTimer = null;
-    const cfMap = new Map((data.cfProfiles || []).map((c) => [c.id, c]));
     const container = document.getElementById('gate-profiles');
-    container.innerHTML = data.instances?.length ? data.instances.map((inst) => {
-      const cf = inst.cfProfileId ? cfMap.get(inst.cfProfileId) : null;
-      return `
+    container.innerHTML = data.instances?.length ? data.instances.map((inst) => `
       <div class="gate-profile-card" style="cursor:default">
         <div style="min-width:0;flex:1">
-          <div style="font-weight:600;display:flex;align-items:center;gap:6px">
-            <span>${esc(inst.name)}</span>
-            <span class="tier-dots">
-              <span class="tier-dot ${inst.savedPassword ? 'on' : ''}" title="${inst.savedPassword ? 'L1 密码已保存' : 'L1 未保存密码'}"></span>
-              <span class="tier-dot ${inst.savedSetupSecret ? 'on' : ''}" title="${inst.savedSetupSecret ? 'L2 SETUP_SECRET 已保存' : 'L2 未保存 SETUP_SECRET'}"></span>
-              <span class="tier-dot ${cf?.savedApiToken ? 'on' : ''}" title="${cf?.savedApiToken ? 'L3 Cloudflare API 已就绪' : 'L3 未配置 Cloudflare'}"></span>
-            </span>
-          </div>
+          <div style="font-weight:600">${esc(inst.name)}</div>
           <div class="track-sub">${esc(inst.baseUrl)}${inst.username ? ` · ${esc(inst.username)}` : ''}</div>
         </div>
-        <div class="row-actions" style="gap:6px">
-          <button type="button" class="btn btn-sm gate-ops-inst" data-inst-id="${esc(inst.id)}" title="免登录进入升级/备份/回滚面板">运维直连</button>
-          <button type="button" class="btn btn-primary btn-sm gate-login-inst" data-inst-id="${esc(inst.id)}">${inst.savedPassword ? '一键登录' : '登录'}</button>
+        <div class="row-actions gap-xs">
+          <button type="button" class="btn btn-sm gate-ops-inst" data-inst-id="${esc(inst.id)}" title="${L('免登录进入升级/备份/回滚面板', 'Open upgrade, backup, and rollback tools without signing in')}">${L('运维直连', 'Ops Mode')}</button>
+          <button type="button" class="btn btn-primary btn-sm gate-login-inst" data-inst-id="${esc(inst.id)}">${inst.savedPassword ? L('一键登录', 'Quick Sign In') : L('登录', 'Sign In')}</button>
         </div>
-      </div>`;
-    }).join('') : '';
+      </div>`).join('') : '';
     container.querySelectorAll('.gate-login-inst').forEach((btn) => btn.addEventListener('click', () => switchInstance(btn.dataset.instId)));
     container.querySelectorAll('.gate-ops-inst').forEach((btn) => btn.addEventListener('click', () => connectOps({ instanceId: btn.dataset.instId }, 'worker')));
     return;
@@ -601,15 +697,9 @@ async function refreshState() {
   gate.classList.add('hidden');
   shell.classList.remove('hidden');
   const inst = data.activeInstance;
-  const cf = data.cfProfiles.find((c) => c.id === inst?.cfProfileId);
   document.getElementById('active-instance-initial').textContent = (inst?.name || 'F').slice(0, 1).toUpperCase();
-  document.getElementById('active-instance-name').textContent = inst?.name || '已连接实例';
-  document.getElementById('active-instance-host').textContent = `${!data.loggedIn ? '[运维] ' : ''}${inst?.baseUrl?.replace(/^https?:\/\//u, '') || ''}`;
-  document.getElementById('active-instance-dots').innerHTML = `
-    <span class="tier-dot ${data.loggedIn ? 'on' : ''}" title="${data.loggedIn ? 'L1 管理员已登录' : 'L1 未登录（当前为运维直连模式）'}"></span>
-    <span class="tier-dot ${inst?.savedSetupSecret ? 'on' : ''}" title="${inst?.savedSetupSecret ? 'L2 SETUP_SECRET 已配置' : 'L2 未配置 SETUP_SECRET'}"></span>
-    <span class="tier-dot ${cf?.savedApiToken ? 'on' : ''}" title="${cf?.savedApiToken ? 'L3 Cloudflare API 已就绪' : 'L3 未配置 Cloudflare 凭据'}"></span>
-  `;
+  document.getElementById('active-instance-name').textContent = inst?.name || L('已连接实例', 'Connected');
+  document.getElementById('active-instance-host').textContent = `${!data.loggedIn ? L('[运维] ', '[Ops] ') : ''}${inst?.baseUrl?.replace(/^https?:\/\//u, '') || ''}`;
   if (!taskPollTimer) {
     taskPollTimer = setInterval(refreshTasks, 2500);
     refreshTasks();
@@ -632,7 +722,7 @@ async function tryAutoConnect() {
   const errBox = document.getElementById('gate-error');
   const profilesBox = document.getElementById('gate-profiles');
   if (profilesBox) {
-    profilesBox.innerHTML = `<div class="gate-profile-card" style="justify-content:center;cursor:default"><span class="track-sub">正在自动连接到「${esc(target.name)}」…</span></div>`;
+    profilesBox.innerHTML = `<div class="gate-profile-card" style="justify-content:center;cursor:default"><span class="track-sub">${L(`正在自动连接到「${esc(target.name)}」…`, `Connecting to "${esc(target.name)}"…`)}</span></div>`;
   }
   try {
     const res = await api('/api/connect', { method: 'POST', body: { instanceId: target.id } });
@@ -644,9 +734,9 @@ async function tryAutoConnect() {
   } catch (err) {
     if (errBox) {
       errBox.innerHTML = `
-        <div>自动连接「${esc(target.name)}」失败：${esc(err.message)}</div>
+        <div>${L(`自动连接「${esc(target.name)}」失败：`, `Auto-connect to "${esc(target.name)}" failed: `)}${esc(err.message)}</div>
         <div style="margin-top:8px">
-          <button type="button" id="gate-auto-ops-fallback" class="btn btn-sm">以运维直连模式进入「${esc(target.name)}」</button>
+          <button type="button" id="gate-auto-ops-fallback" class="btn btn-sm">${L(`以运维直连模式进入「${esc(target.name)}」`, `Enter Ops Mode for "${esc(target.name)}"`)}</button>
         </div>
       `;
       errBox.classList.remove('hidden');
@@ -659,7 +749,141 @@ async function tryAutoConnect() {
   }
 }
 
+onLangChange(() => {
+  if (playBtn) playBtn.textContent = audioEl.paused ? L('播放', 'Play') : L('暂停', 'Pause');
+  updateTaskDock(appState.tasks || []);
+  refreshState().then(() => {
+    if (appState.loggedIn || appState.opsConnected) {
+      const route = parseHashRoute();
+      navigate(currentView || route.view, route.sub);
+    }
+  }).catch(() => {});
+});
+
+function installMethodLabel(method) {
+  if (method === 'npm-global') return L('npm 全局安装', 'Global npm install');
+  if (method === 'npx') return L('npx 临时运行', 'npx');
+  if (method === 'git') return L('Git 源码目录', 'Git checkout');
+  return L('独立预打包压缩包', 'Standalone release archive');
+}
+
+function syncVersionBadge() {
+  const badge = document.getElementById('version-badge');
+  if (!badge) return;
+  const ver = appState.version || '1.1.1';
+  const info = appState.updateInfo;
+  badge.textContent = info?.updateAvailable && info.latestVersion ? `${ver} → ${info.latestVersion}` : ver;
+  badge.classList.toggle('has-update', Boolean(info?.updateAvailable));
+  badge.title = info?.updateAvailable && info.latestVersion
+    ? L(`发现新版本 v${info.latestVersion}，点击查看更新方式`, `Update v${info.latestVersion} available — click for instructions`)
+    : L('查看版本与更新', 'Check version & updates');
+}
+
+async function checkSelfUpdate({ force = false } = {}) {
+  try {
+    const info = await api(`/api/self/update-check${force ? '?force=1' : ''}`);
+    appState.updateInfo = info;
+    syncVersionBadge();
+    return info;
+  } catch {
+    return null;
+  }
+}
+
+function openUpdateDialog() {
+  const renderBody = (info) => {
+    const current = info?.currentVersion || appState.version || '1.1.1';
+    const latest = info?.latestVersion || '';
+    const hasUpdate = Boolean(info?.updateAvailable && latest);
+    const method = info?.installMethod || 'archive';
+    const cliCmd = method === 'npm-global'
+      ? 'flaretune-manager update'
+      : (info?.updateCommand || 'npx flaretune-manager@latest');
+    const releaseUrl = info?.releaseUrl || 'https://github.com/arctan303/FlareTune-Manager/releases';
+
+    openDialog(L('版本与更新', 'Version & Updates'), `
+      <div class="form-stack">
+        <div class="meta-strip">
+          <div class="meta-pill-item"><span class="meta-k">${L('当前版本', 'Current')}</span><strong>v${esc(current)}</strong></div>
+          <div class="meta-pill-item"><span class="meta-k">${L('最新版本', 'Latest')}</span><strong>${latest ? `v${esc(latest)}` : L('未获取', 'Unavailable')}</strong></div>
+          <div class="meta-pill-item"><span class="meta-k">${L('运行方式', 'Install')}</span><span class="source-pill">${esc(installMethodLabel(method))}</span></div>
+        </div>
+        ${hasUpdate ? `
+          <div class="notice-banner" style="margin-bottom:0">
+            <div>
+              <strong>${L(`发现新版本 v${latest}`, `New version v${latest} available`)}</strong>
+              <div class="track-sub">${L('实例档案、本地备份与系统钥匙串中的密钥会自动保留。', 'Your profiles, local backups, and keychain secrets are preserved automatically.')}</div>
+            </div>
+            <a class="btn btn-sm" href="${esc(releaseUrl)}" target="_blank" rel="noreferrer">GitHub Release ↗</a>
+          </div>
+        ` : `
+          <div class="readonly-box">
+            ${info?.offline
+              ? L('暂时无法连接更新源，请检查网络或直接访问 GitHub Releases。', 'Unable to reach update server. Check your network or visit GitHub Releases.')
+              : L(`当前已是最新版本 v${current}。`, `You are up to date (v${current}).`)}
+          </div>
+        `}
+        ${method !== 'archive' ? `
+          <div>
+            <div class="track-sub" style="margin-bottom:6px">${L('在终端运行以下命令更新：', 'Run this command in your terminal to update:')}</div>
+            <div class="code-copy-row">
+              <code>${esc(cliCmd)}</code>
+              <button type="button" class="btn btn-sm" id="upd-copy-cmd">${L('复制', 'Copy')}</button>
+            </div>
+          </div>
+        ` : `
+          <div class="track-sub">
+            ${L(
+              '你正在运行独立压缩包版本：下载新版压缩包并解压替换目录即可，或改用 <code>npx flaretune-manager@latest</code> / <code>npm install -g flaretune-manager</code>。',
+              'You are running a standalone archive: download and extract the new archive, or switch to <code>npx flaretune-manager@latest</code> / <code>npm install -g flaretune-manager</code>.',
+            )}
+          </div>
+        `}
+        ${info?.notes ? `
+          <div>
+            <div class="track-sub" style="margin-bottom:6px">${L('更新摘要', 'Release Notes')}</div>
+            <div class="log-box">${esc(info.notes)}</div>
+          </div>
+        ` : ''}
+        <div class="form-actions flex-between">
+          <button type="button" id="upd-recheck-btn" class="btn btn-sm">${L('重新检查', 'Check Now')}</button>
+          <div class="row-actions gap-xs">
+            <a class="btn btn-sm" href="${esc(releaseUrl)}" target="_blank" rel="noreferrer">${L('查看发布页 ↗', 'Releases ↗')}</a>
+            <button type="button" id="upd-close-btn" class="btn btn-primary btn-sm">${L('关闭', 'Close')}</button>
+          </div>
+        </div>
+      </div>
+    `);
+    document.getElementById('upd-close-btn')?.addEventListener('click', closeDialog);
+    document.getElementById('upd-copy-cmd')?.addEventListener('click', async () => {
+      try {
+        await navigator.clipboard.writeText(cliCmd);
+        toast(L('更新命令已复制到剪贴板。', 'Update command copied.'), 'success');
+      } catch {
+        toast(L('复制失败，请手动选中复制。', 'Copy failed. Please copy manually.'), 'error');
+      }
+    });
+    document.getElementById('upd-recheck-btn')?.addEventListener('click', async (e) => {
+      await withBusy(e.currentTarget, async () => {
+        const fresh = await checkSelfUpdate({ force: true });
+        renderBody(fresh || appState.updateInfo);
+      }, L('检查中…', 'Checking…'));
+    });
+  };
+
+  renderBody(appState.updateInfo);
+  if (!appState.updateInfo) {
+    checkSelfUpdate().then((info) => {
+      if (info && document.getElementById('upd-recheck-btn')) renderBody(info);
+    });
+  }
+}
+
+document.getElementById('version-badge')?.addEventListener('click', openUpdateDialog);
+
 refreshState().then(async () => {
+  syncVersionBadge();
+  checkSelfUpdate();
   if (appState.loggedIn || appState.opsConnected) {
     const route = parseHashRoute();
     const targetView = (!appState.loggedIn && (route.view === 'catalog' || route.view === 'ingest')) ? 'worker' : route.view;

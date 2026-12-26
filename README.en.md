@@ -42,36 +42,31 @@
 
 Requires Node.js `^22.18.0` or `>=24.11.0`. For loudness measurement, install [FFmpeg](https://ffmpeg.org/) on `PATH` (or point `FLARETUNE_FFMPEG` to it).
 
-### Option 1: Run via npm (recommended)
-
-Listens on `127.0.0.1` only and opens your browser automatically:
+Listens on `127.0.0.1` only, opens your browser automatically, and supports both English and Simplified Chinese:
 
 ```bash
-npx flaretune-manager
+# Always run the latest release (recommended)
+npx flaretune-manager@latest
 ```
 
-Or install globally for frequent use:
+Or install globally for frequent use and easy updates:
 
 ```bash
 npm install -g flaretune-manager
 flaretune-manager
+
+# Check and update to the latest release later
+flaretune-manager update
 ```
 
-### Option 2: Prebuilt GitHub Release Archive
-
-Download `flaretune-manager-v1.1.0.tar.gz` or `flaretune-manager-v1.1.0.zip` from the [Releases page](https://github.com/arctan303/FlareTune-Manager/releases) (includes production dependencies, ready to run):
-
-```bash
-tar -xzf flaretune-manager-v1.1.0.tar.gz
-cd flaretune-manager-v1.1.0
-node cli.mjs start
-```
+> **Offline / no-npm fallback**: Prebuilt `.tar.gz` and `.zip` archives (with production dependencies bundled) are also available on the [Releases page](https://github.com/arctan303/FlareTune-Manager/releases) — extract and run `node cli.mjs start`. Profiles, backups, and OS keychain secrets are stored outside the app folder and are preserved across updates.
 
 ### Useful CLI Commands
 
 Interactive hidden input by default, or pipe via `--stdin` to avoid leaving secrets in shell history:
 
 ```bash
+flaretune-manager update
 flaretune-manager profile list
 flaretune-manager secret set <instance> --password [--stdin]
 flaretune-manager secret set <instance> --setup-secret [--stdin]

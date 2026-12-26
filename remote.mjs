@@ -1,4 +1,5 @@
 import { targetUrl } from './core.mjs';
+import { pickLang } from './i18n.mjs';
 
 export class RemoteInstanceError extends Error {
   constructor(message, { status = 0, code = 'REMOTE_ERROR', body = null } = {}) {
@@ -17,28 +18,30 @@ function extractCookies(response) {
   return single ? [single] : [];
 }
 
-function formatNetworkError(err) {
+function formatNetworkError(err, lang = 'zh') {
+  const t = (zh, en) => pickLang(lang, zh, en);
   const code = String(err?.cause?.code || err?.code || '').toUpperCase();
   const msg = String(err?.cause?.message || err?.message || '');
   if (code === 'ENOTFOUND' || code === 'EAI_AGAIN' || /getaddrinfo|enotfound/iu.test(msg)) {
-    return '找不到该站点地址，请检查网址是否拼写正确。';
+    return t('找不到该站点地址，请检查网址是否拼写正确。', 'Could not resolve this site address. Please check the URL.');
   }
   if (code === 'ECONNREFUSED' || /econnrefused/iu.test(msg)) {
-    return '无法连接到该服务器，请确认站点服务已启动且地址可访问。';
+    return t('无法连接到该服务器，请确认站点服务已启动且地址可访问。', 'Connection refused. Verify that the server is running and reachable.');
   }
   if (code === 'ETIMEDOUT' || code === 'UND_ERR_CONNECT_TIMEOUT' || code === 'UND_ERR_HEADERS_TIMEOUT' || err?.name === 'AbortError' || /timeout|timed out/iu.test(msg)) {
-    return '连接站点超时，请检查网络或代理设置后重试。';
+    return t('连接站点超时，请检查网络或代理设置后重试。', 'Connection timed out. Check your network or proxy settings and retry.');
   }
   if (/^CERT_|^ERR_TLS_|DEPTH_ZERO_SELF_SIGNED_CERT|UNABLE_TO_VERIFY_LEAF_SIGNATURE/iu.test(code) || /certificate|tls|ssl/iu.test(msg)) {
-    return 'HTTPS 证书校验失败，请检查站点证书是否有效。';
+    return t('HTTPS 证书校验失败，请检查站点证书是否有效。', 'HTTPS certificate verification failed. Check that the site certificate is valid.');
   }
-  return '无法连接到该站点，请检查网址是否正确或网络是否通畅。';
+  return t('无法连接到该站点，请检查网址是否正确或网络是否通畅。', 'Unable to connect to this site. Check the URL and your network connection.');
 }
 
 export class RemoteInstance {
-  constructor(baseUrl, fetchImpl = fetch) {
+  constructor(baseUrl, fetchImpl = fetch, { lang = 'zh' } = {}) {
     this.base = targetUrl(baseUrl);
     this.fetch = fetchImpl;
+    this.lang = lang;
     this.cookies = new Map();
     this.account = null;
   }
@@ -85,7 +88,7 @@ export class RemoteInstance {
       });
     } catch (err) {
       if (err instanceof RemoteInstanceError) throw err;
-      throw new RemoteInstanceError(formatNetworkError(err), { status: 0, code: 'NETWORK_ERROR' });
+      throw new RemoteInstanceError(formatNetworkError(err, options.lang || this.lang), { status: 0, code: 'NETWORK_ERROR' });
     }
     this.captureCookies(response);
     return response;

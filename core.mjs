@@ -1,6 +1,6 @@
 import { randomBytes } from 'node:crypto';
 
-export const MANAGER_VERSION = '1.1.0';
+export const MANAGER_VERSION = '1.1.1';
 export const WORKER_MAX_BYTES = 100 * 1024 * 1024;
 
 export const AUDIO_TYPES = Object.freeze({

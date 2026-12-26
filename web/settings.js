@@ -1,16 +1,20 @@
-import { api, esc, formatDateTime, taskStatusMeta, toast } from './api.js';
+import { api, confirmDialog, esc, formatDateTime, taskStatusMeta, toast } from './api.js';
+import { L, getLang } from './i18n.js';
 
-const DOCS_DEPLOY = 'https://flaretune.arcinks.com/docs/deployment/';
 const CF_TOKENS_URL = 'https://dash.cloudflare.com/profile/api-tokens';
 const CF_DASH_URL = 'https://dash.cloudflare.com/';
+
+function docsDeployUrl() {
+  return L('https://flaretune.arcinks.com/docs/deployment/', 'https://flaretune.arcinks.com/en/docs/deployment/');
+}
 
 function bindCopyButtons(root) {
   root.querySelectorAll('[data-copy]').forEach((btn) => btn.addEventListener('click', async () => {
     try {
       await navigator.clipboard.writeText(btn.dataset.copy);
-      toast('已复制到剪贴板。');
+      toast(L('已复制到剪贴板。', 'Copied to clipboard.'));
     } catch {
-      toast('复制失败，请手动选中复制。', 'error');
+      toast(L('复制失败，请手动选中复制。', 'Copy failed. Please copy manually.'), 'error');
     }
   }));
 }
@@ -23,6 +27,7 @@ export function createSettingsController(app) {
 
   async function renderSettings(nextTab) {
     if (nextTab) tab = nextTab;
+    app.syncSettingsTab?.(tab);
     app.setHash(`settings/${tab}`);
     const main = document.getElementById('main-content');
     const state = app.getState();
@@ -30,21 +35,7 @@ export function createSettingsController(app) {
     const cfProfiles = state.cfProfiles || [];
     const linkedCf = cfProfiles.find((c) => c.id === inst?.cfProfileId) || null;
 
-    main.innerHTML = `
-      <div class="page-header">
-        <h1>设置</h1>
-      </div>
-      <div class="page-tabs" role="tablist">
-        <button type="button" class="page-tab ${tab === 'current' ? 'active' : ''}" data-stab="current">当前实例与密钥</button>
-        <button type="button" class="page-tab ${tab === 'cf' ? 'active' : ''}" data-stab="cf">Cloudflare 凭据池</button>
-        <button type="button" class="page-tab ${tab === 'ai' ? 'active' : ''}" data-stab="ai">本机 AI 服务</button>
-        <button type="button" class="page-tab ${tab === 'instances' ? 'active' : ''}" data-stab="instances">多实例管理</button>
-        <button type="button" class="page-tab ${tab === 'local' ? 'active' : ''}" data-stab="local">本机与外观</button>
-      </div>
-      <div id="settings-panel"></div>
-    `;
-
-    main.querySelectorAll('[data-stab]').forEach((btn) => btn.addEventListener('click', () => renderSettings(btn.dataset.stab)));
+    main.innerHTML = '<div id="settings-panel" class="settings-pane"></div>';
     const panel = document.getElementById('settings-panel');
 
     if (tab === 'current') renderCurrentTab(panel, inst, cfProfiles, linkedCf);
@@ -68,7 +59,7 @@ export function createSettingsController(app) {
 
   function renderCurrentTab(panel, inst, cfProfiles, linkedCf) {
     if (!inst) {
-      panel.innerHTML = '<div class="empty-state">当前未连接实例。</div>';
+      panel.innerHTML = `<div class="empty-state">${L('当前未连接实例。', 'No instance connected.')}</div>`;
       return;
     }
     const draft = draftByInst.get(inst.id) || {};
@@ -76,7 +67,7 @@ export function createSettingsController(app) {
     const activeCfId = val('cfProfileId', '');
     const activeCf = cfProfiles.find((c) => c.id === activeCfId) || linkedCf;
 
-    const cfOpts = ['<option value="">不关联 Cloudflare 档案</option>', ...cfProfiles.map(
+    const cfOpts = [`<option value="">${L('不关联 Cloudflare 档案', 'No Cloudflare profile linked')}</option>`, ...cfProfiles.map(
       (c) => `<option value="${esc(c.id)}" ${activeCfId === c.id ? 'selected' : ''}>${esc(c.name)} (${esc(c.accountId.slice(0, 8))}...)</option>`,
     )].join('');
     const state = app.getState();
@@ -87,105 +78,112 @@ export function createSettingsController(app) {
     const cliSetup = `npx flaretune-manager secret set "${inst.name}" --setup-secret`;
 
     panel.innerHTML = `
-      <div class="settings-grid">
-        <div class="section-card">
-          <div class="section-card-head">
-            <h2>实例凭据与资源绑定（L1 / L2 / L3）</h2>
-            <div class="row-actions" style="gap:6px">
-              <span class="source-pill ${state.loggedIn ? 'ok' : 'warn'}">${state.loggedIn ? 'L1 管理员已登录' : '运维直连模式'}</span>
-              ${!state.loggedIn ? '<button type="button" id="set-quick-login-btn" class="btn btn-sm">登录管理员</button>' : ''}
+      <div class="settings-page-head">
+        <h1>${L('当前实例', 'Current Instance')}</h1>
+        <div class="row-actions gap-xs">
+          <span class="source-pill ${state.loggedIn ? 'ok' : 'warn'}">${state.loggedIn ? L('管理员已登录', 'Admin Signed In') : L('运维直连模式', 'Ops Mode')}</span>
+          ${!state.loggedIn ? `<button type="button" id="set-quick-login-btn" class="btn btn-sm">${L('登录管理员', 'Admin Sign In')}</button>` : ''}
+          <a class="btn btn-sm" href="${esc(workerDashUrl)}" target="_blank" rel="noreferrer">CF Workers ↗</a>
+          <a class="btn btn-sm" href="${docsDeployUrl()}" target="_blank" rel="noreferrer">${L('部署文档 ↗', 'Docs ↗')}</a>
+        </div>
+      </div>
+
+      <form id="cur-inst-form" class="form-stack">
+        <section class="settings-group">
+          <div class="settings-group-head">
+            <h2>${L('站点与管理员连接', 'Instance & Admin Account')}</h2>
+          </div>
+          <div class="form-stack">
+            <div class="form-row-2">
+              <label class="field"><span>${L('实例名称', 'Instance Name')}</span><input name="name" value="${esc(val('name'))}" required /></label>
+              <label class="field"><span>${L('实例地址', 'Instance URL')}</span><input name="baseUrl" type="url" value="${esc(val('baseUrl'))}" required /></label>
+            </div>
+            <div class="form-row-2">
+              <label class="field"><span>${L('管理员账号（运维直连可留空）', 'Admin Username (optional for Ops Mode)')}</span><input name="username" value="${esc(val('username'))}" /></label>
+              <label class="field">
+                <span>${L(`管理员密码（${inst.savedPassword ? '已保存，留空不改' : '未保存'}）`, `Admin Password (${inst.savedPassword ? 'saved, leave blank to keep' : 'not saved'})`)}</span>
+                <input name="password" type="password" placeholder="${esc(L('留空保持当前密码', 'Leave blank to keep current password'))}" />
+              </label>
             </div>
           </div>
-          <form id="cur-inst-form" class="form-stack">
-            <div class="form-row-2">
-              <label class="field"><span>实例名称</span><input name="name" value="${esc(val('name'))}" required /></label>
-              <label class="field"><span>L1 管理员账号（运维直连可留空）</span><input name="username" value="${esc(val('username'))}" /></label>
-            </div>
-            <label class="field"><span>实例地址</span><input name="baseUrl" type="url" value="${esc(val('baseUrl'))}" required /></label>
-            <div class="form-row-2">
-              <label class="field">
-                <span>L1 管理员密码（${inst.savedPassword ? '已保存，留空不改' : '未保存'}）</span>
-                <input name="password" type="password" placeholder="留空保持当前密码" />
-              </label>
-              <label class="field">
-                <span>L2 升级/初始化密钥 SETUP_SECRET（${inst.savedSetupSecret ? '已保存，留空不改' : '未保存'}）</span>
-                <input name="setupSecret" type="password" placeholder="对应 Worker Secret SETUP_SECRET" />
-              </label>
-            </div>
-            ${inst.savedSetupSecret ? `
-              <div class="row-actions" style="justify-content:flex-end;margin-top:-4px">
-                <button type="button" id="set-clear-setup-btn" class="btn btn-sm">清除已保存的 SETUP_SECRET</button>
-              </div>
-            ` : ''}
+        </section>
+
+        <section class="settings-group">
+          <div class="settings-group-head">
+            <h2>${L('Cloudflare 资源绑定', 'Cloudflare Resource Bindings')}</h2>
+            <button type="button" id="set-discover-btn" class="btn btn-sm" ${activeCf?.savedApiToken ? '' : 'disabled'}>${L('重新读取 D1 / R2 绑定', 'Re-read D1 / R2 Bindings')}</button>
+          </div>
+          <div class="form-stack">
             <label class="field">
-              <span>L3 关联 Cloudflare 凭据档案（用于备份 / 一键升级 / 回滚 / 巡检）</span>
+              <span>${L('关联 Cloudflare 凭据档案（用于备份 / 一键升级 / 回滚 / 巡检）', 'Linked Cloudflare Profile (for backups, upgrades, rollbacks & audit)')}</span>
               <select name="cfProfileId" id="set-cf-select">${cfOpts}</select>
             </label>
             <div class="form-row-2">
               <label class="field">
-                <span>从 Cloudflare 选择 Worker（选中自动读取 D1/R2）</span>
+                <span>${L('从 Cloudflare 选择 Worker（选中自动读取 D1/R2）', 'Select Worker from Cloudflare (auto-reads D1/R2)')}</span>
                 <select id="set-worker-picker" ${activeCf?.savedApiToken ? '' : 'disabled'}>
-                  <option value="">${activeCf?.savedApiToken ? '正在加载 Worker 列表…' : '请先选择已配置 Token 的 CF 档案'}</option>
+                  <option value="">${activeCf?.savedApiToken ? L('正在加载 Worker 列表…', 'Loading Workers…') : L('请先选择已配置 Token 的 CF 档案', 'Select a CF profile with API Token first')}</option>
                 </select>
               </label>
               <label class="field">
-                <span>Worker 名称（可选择或手动填写）</span>
-                <input name="workerName" id="set-worker-input" value="${esc(val('workerName'))}" placeholder="例如 tune 或 tune-dev" />
+                <span>${L('Worker 名称（可选择或手动填写）', 'Worker Name (select or enter manually)')}</span>
+                <input name="workerName" id="set-worker-input" value="${esc(val('workerName'))}" placeholder="${esc(L('例如 tune 或 tune-dev', 'e.g. tune or tune-dev'))}" />
               </label>
             </div>
             <div class="form-row-2">
               <label class="field">
-                <span>D1 Database ID（可下拉选择或手填）</span>
-                <input name="d1DatabaseId" id="set-d1-input" list="set-d1-datalist" value="${esc(val('d1DatabaseId'))}" placeholder="选定 Worker 自动读取，或点右侧箭头选择" />
+                <span>${L('D1 Database ID', 'D1 Database ID')}</span>
+                <input name="d1DatabaseId" id="set-d1-input" list="set-d1-datalist" value="${esc(val('d1DatabaseId'))}" placeholder="${esc(L('选定 Worker 自动读取，或点右侧箭头选择', 'Auto-detected from Worker, or pick from list'))}" />
                 <datalist id="set-d1-datalist"></datalist>
               </label>
               <label class="field">
-                <span>R2 Bucket 名称（可下拉选择或手填）</span>
-                <input name="r2Bucket" id="set-r2-input" list="set-r2-datalist" value="${esc(val('r2Bucket'))}" placeholder="选定 Worker 自动读取，或点右侧箭头选择" />
+                <span>${L('R2 Bucket 名称', 'R2 Bucket Name')}</span>
+                <input name="r2Bucket" id="set-r2-input" list="set-r2-datalist" value="${esc(val('r2Bucket'))}" placeholder="${esc(L('选定 Worker 自动读取，或点右侧箭头选择', 'Auto-detected from Worker, or pick from list'))}" />
                 <datalist id="set-r2-datalist"></datalist>
               </label>
             </div>
             <div class="form-row-2">
-              <label class="field"><span>R2 媒体前缀</span><input name="r2Prefix" id="set-prefix-input" value="${esc(val('r2Prefix', 'media'))}" /></label>
+              <label class="field"><span>${L('R2 媒体前缀', 'R2 Media Prefix')}</span><input name="r2Prefix" id="set-prefix-input" value="${esc(val('r2Prefix', 'media'))}" /></label>
               <div></div>
             </div>
-            <div class="form-actions" style="justify-content:space-between;flex-wrap:wrap">
-              <button type="button" id="set-discover-btn" class="btn btn-sm" ${activeCf?.savedApiToken ? '' : 'disabled'}>重新读取 D1 / R2 绑定</button>
-              <button type="submit" id="set-save-inst-btn" class="btn btn-primary">保存配置</button>
-            </div>
-          </form>
-        </div>
-
-        <div>
-          <div class="guide-card">
-            <h3>三层凭据说明（对应左下角 3 个状态点）</h3>
-            <ol class="guide-steps">
-              <li><strong>L1 管理员账号</strong>：解锁全量曲库（歌曲 / 歌手 / 专辑 / 总歌手 / 歌词）、批量入库与响度补算。</li>
-              <li><strong>L2 <code>SETUP_SECRET</code></strong>：对应 Cloudflare Worker 的 <code>SETUP_SECRET</code> Secret，用于在一键升级向导中驱动服务端跨代数据库迁移（站点处于 <code>upgrade_required</code> / <code>503</code> 时无需 L1 登录即可使用）。</li>
-              <li><strong>L3 Cloudflare 凭据档案</strong>：解锁 D1 强制备份、老歌手写真 R2 无损搬迁、预构建包部署、Worker 一键回滚与存储巡检；同账号多实例可共享同一条 CF 档案。</li>
-            </ol>
-            <div class="guide-links">
-              <a class="btn btn-sm" href="${esc(workerDashUrl)}" target="_blank" rel="noreferrer">打开 CF Workers 控制台 ↗</a>
-              <a class="btn btn-sm" href="${DOCS_DEPLOY}" target="_blank" rel="noreferrer">查看官网部署文档 ↗</a>
-            </div>
           </div>
+        </section>
 
-          <div class="guide-card">
-            <h3>命令行安全写入密钥</h3>
-            <div class="track-sub">默认隐藏输入或通过管道加 <code>--stdin</code>，不留终端历史明文：</div>
-            <div class="code-copy-row"><code>${esc(cliPwd)}</code><button type="button" class="btn btn-sm" data-copy="${esc(cliPwd)}">复制</button></div>
-            <div class="code-copy-row"><code>${esc(cliSetup)}</code><button type="button" class="btn btn-sm" data-copy="${esc(cliSetup)}">复制</button></div>
+        <details class="section-card advanced-panel">
+          <summary class="advanced-summary">${L('高级：跨代升级密钥（SETUP_SECRET）与命令行', 'Advanced: Cross-Gen Upgrade Key (SETUP_SECRET) & CLI')}</summary>
+          <div class="form-stack" style="margin-top:12px">
+            <div class="track-sub">${L('仅在跨中/大版本数据库迁移或初始化空库时使用，日常曲库管理与常规运维无需填写。', 'Only needed for cross-generation database migrations or initial setup. Not required for daily catalog or ops tasks.')}</div>
+            <label class="field">
+              <span>${L(`SETUP_SECRET（${inst.savedSetupSecret ? '已保存，留空不改' : '未保存'}）`, `SETUP_SECRET (${inst.savedSetupSecret ? 'saved, leave blank to keep' : 'not saved'})`)}</span>
+              <input name="setupSecret" type="password" placeholder="${esc(L('对应 Worker Secret SETUP_SECRET', 'Matches Worker secret SETUP_SECRET'))}" />
+            </label>
+            ${inst.savedSetupSecret ? `
+              <div class="row-actions" style="justify-content:flex-end">
+                <button type="button" id="set-clear-setup-btn" class="btn btn-sm">${L('清除已保存的 SETUP_SECRET', 'Clear Saved SETUP_SECRET')}</button>
+              </div>
+            ` : ''}
+            <div class="track-sub">${L('命令行安全写入密钥（隐藏输入或配合 --stdin）：', 'Set secrets via CLI (hidden prompt or --stdin):')}</div>
+            <div class="code-copy-row"><code>${esc(cliPwd)}</code><button type="button" class="btn btn-sm" data-copy="${esc(cliPwd)}">${L('复制', 'Copy')}</button></div>
+            <div class="code-copy-row"><code>${esc(cliSetup)}</code><button type="button" class="btn btn-sm" data-copy="${esc(cliSetup)}">${L('复制', 'Copy')}</button></div>
           </div>
+        </details>
+
+        <div class="form-actions">
+          <button type="submit" id="set-save-inst-btn" class="btn btn-primary">${L('保存配置', 'Save Settings')}</button>
         </div>
-      </div>
+      </form>
     `;
     bindCopyButtons(panel);
     document.getElementById('set-quick-login-btn')?.addEventListener('click', () => app.openQuickAdminLogin?.());
     document.getElementById('set-clear-setup-btn')?.addEventListener('click', async () => {
-      if (!confirm('确定清除本地保存的 L2 SETUP_SECRET？')) return;
+      if (!await confirmDialog({
+        title: L('清除 SETUP_SECRET', 'Clear SETUP_SECRET'),
+        message: L('确定清除本地保存的 SETUP_SECRET？', 'Remove the locally saved SETUP_SECRET?'),
+        danger: true,
+      })) return;
       try {
         await api('/api/instances', { method: 'POST', body: { id: inst.id, clearSetupSecret: true } });
-        toast('已清除本地保存的 SETUP_SECRET。');
+        toast(L('已清除本地保存的 SETUP_SECRET。', 'Cleared saved SETUP_SECRET.'));
         await app.refreshState();
         renderSettings('current');
       } catch (err) { toast(err.message, 'error'); }
@@ -221,7 +219,7 @@ export function createSettingsController(app) {
     async function fetchBindingsForWorker(workerName, { persist = false } = {}) {
       const cf = selectedCfProfile();
       if (!cf?.savedApiToken || !workerName) return;
-      if (discoverBtn) { discoverBtn.disabled = true; discoverBtn.textContent = '读取绑定中…'; }
+      if (discoverBtn) { discoverBtn.disabled = true; discoverBtn.textContent = L('读取绑定中…', 'Reading bindings…'); }
       try {
         const res = await api('/api/ops/cf/discover', {
           method: 'POST',
@@ -233,15 +231,21 @@ export function createSettingsController(app) {
         saveDraft();
         const missing = [!res.d1DatabaseId ? 'D1' : '', !res.r2Bucket ? 'R2' : ''].filter(Boolean);
         toast(missing.length
-          ? `已读取「${workerName}」绑定（未绑定 ${missing.join('/')}，可下拉选择或手填），别忘了点击「保存配置」。`
-          : `已自动读取「${workerName}」绑定（D1 + R2），请点击「保存配置」生效。`);
+          ? L(
+            `已读取「${workerName}」绑定（未绑定 ${missing.join('/')}，可下拉选择或手填），别忘了点击「保存配置」。`,
+            `Loaded bindings for "${workerName}" (missing ${missing.join('/')} — pick or enter manually). Remember to click Save Settings.`,
+          )
+          : L(
+            `已自动读取「${workerName}」绑定（D1 + R2），请点击「保存配置」生效。`,
+            `Loaded D1 + R2 bindings for "${workerName}". Click Save Settings to apply.`,
+          ));
         if (persist) await app.refreshState();
       } catch (err) {
         toast(err.message, 'error');
       } finally {
         if (discoverBtn) {
           discoverBtn.disabled = !selectedCfProfile()?.savedApiToken;
-          discoverBtn.textContent = '重新读取 D1 / R2 绑定';
+          discoverBtn.textContent = L('重新读取 D1 / R2 绑定', 'Re-read D1 / R2 Bindings');
         }
       }
     }
@@ -251,13 +255,13 @@ export function createSettingsController(app) {
       if (!workerPicker) return;
       if (!cf?.savedApiToken) {
         workerPicker.disabled = true;
-        workerPicker.innerHTML = '<option value="">请先选择已配置 API Token 的 CF 档案</option>';
+        workerPicker.innerHTML = `<option value="">${L('请先选择已配置 API Token 的 CF 档案', 'Select a CF profile with API Token first')}</option>`;
         if (discoverBtn) discoverBtn.disabled = true;
         return;
       }
       if (discoverBtn) discoverBtn.disabled = false;
       workerPicker.disabled = true;
-      workerPicker.innerHTML = '<option value="">正在获取 Cloudflare Worker 列表…</option>';
+      workerPicker.innerHTML = `<option value="">${L('正在获取 Cloudflare Worker 列表…', 'Fetching Cloudflare Workers…')}</option>`;
       try {
         const res = await api('/api/ops/cf/discover', {
           method: 'POST',
@@ -277,7 +281,7 @@ export function createSettingsController(app) {
           }
         }
         workerPicker.innerHTML = [
-          `<option value="">${workers.length ? `请选择 Worker（共 ${workers.length} 个）` : (res.errors?.workers ? `获取失败：${res.errors.workers}` : '该账号下暂无 Worker，可手动输入')}</option>`,
+          `<option value="">${workers.length ? L(`请选择 Worker（共 ${workers.length} 个）`, `Select a Worker (${workers.length} found)`) : (res.errors?.workers ? L(`获取失败：${res.errors.workers}`, `Failed: ${res.errors.workers}`) : L('该账号下暂无 Worker，可手动输入', 'No Workers in this account — enter manually'))}</option>`,
           ...workers.map((w) => `<option value="${esc(w.id)}" ${w.id === current ? 'selected' : ''}>${esc(w.id)}</option>`),
         ].join('');
         workerPicker.disabled = false;
@@ -290,7 +294,7 @@ export function createSettingsController(app) {
           await fetchBindingsForWorker(current, { persist: false });
         }
       } catch (err) {
-        workerPicker.innerHTML = `<option value="">获取失败：${esc(err.message)}</option>`;
+        workerPicker.innerHTML = `<option value="">${L('获取失败：', 'Failed: ')}${esc(err.message)}</option>`;
         workerPicker.disabled = false;
       }
     }
@@ -332,7 +336,7 @@ export function createSettingsController(app) {
           },
         });
         draftByInst.delete(inst.id);
-        toast('当前实例配置已保存。');
+        toast(L('当前实例配置已保存。', 'Instance settings saved.'));
         await app.refreshState();
         renderSettings('current');
       } catch (err) { toast(err.message, 'error'); }
@@ -340,7 +344,7 @@ export function createSettingsController(app) {
 
     discoverBtn?.addEventListener('click', async () => {
       const workerName = workerInput?.value?.trim() || inst.workerName || '';
-      if (!workerName) return toast('请先选择或填写 Worker 名称。', 'error');
+      if (!workerName) return toast(L('请先选择或填写 Worker 名称。', 'Please select or enter a Worker name first.'), 'error');
       await fetchBindingsForWorker(workerName, { persist: false });
     });
   }
@@ -354,110 +358,86 @@ export function createSettingsController(app) {
       : 'https://dash.cloudflare.com/?to=/:account/r2/api-tokens';
     const cliToken = editing
       ? `npx flaretune-manager cf set "${editing.name}" --api-token`
-      : 'npx flaretune-manager cf set "<CF档案名>" --api-token';
+      : L('npx flaretune-manager cf set "<CF档案名>" --api-token', 'npx flaretune-manager cf set "<profile-name>" --api-token');
 
     panel.innerHTML = `
-      <div class="settings-grid">
-        <div>
-          <div class="section-card">
-            <div class="section-card-head">
-              <h2>已保存的 Cloudflare 凭据档案</h2>
-              ${editing ? '<button type="button" id="cf-new-btn" class="btn btn-sm">新建档案</button>' : ''}
-            </div>
-            ${cfProfiles.length ? cfProfiles.map((c) => {
-              const bound = instances.filter((i) => i.cfProfileId === c.id).map((i) => i.name);
-              return `
-                <div class="sub-item-card">
-                  <div class="section-card-head" style="margin-bottom:4px">
-                    <strong>${esc(c.name)}</strong>
-                    <div class="row-actions" style="gap:6px">
-                      <button type="button" class="btn btn-sm cf-test-btn" data-id="${esc(c.id)}" ${c.savedApiToken ? '' : 'disabled'}>测试权限</button>
-                      <button type="button" class="btn btn-sm cf-edit-btn" data-id="${esc(c.id)}">编辑</button>
-                      <button type="button" class="btn btn-danger btn-sm cf-del-btn" data-id="${esc(c.id)}">删除</button>
-                    </div>
-                  </div>
-                  <div class="track-sub">
-                    Account ID: <code>${esc(c.accountId)}</code> ·
-                    API Token: ${c.savedApiToken ? '已保存' : '未配置'} ·
-                    R2 S3: ${c.savedR2AccessKey && c.savedR2SecretKey ? '已保存' : '未配置'} ·
-                    复用实例：${esc(bound.join('、') || '暂无')}
-                  </div>
-                  <div class="cf-test-result hidden" data-test-result="${esc(c.id)}" style="margin-top:8px"></div>
-                </div>`;
-            }).join('') : '<div class="empty-state" style="padding:20px">尚无 Cloudflare 档案，请在下方添加。同一 CF 账户的多个实例只需建一条档案即可复用。</div>'}
-          </div>
-
-          <div class="section-card">
-            <div class="section-card-head"><h3>${editing ? `编辑档案：${esc(editing.name)}` : '新增 Cloudflare 凭据档案'}</h3></div>
-            <form id="cf-save-form" class="form-stack">
-              <div class="form-row-2">
-                <label class="field"><span>档案名称</span><input name="name" value="${esc(editing?.name || '')}" placeholder="例如：主 Cloudflare 账号" required /></label>
-                <label class="field"><span>Account ID（32 位十六进制）</span><input name="accountId" value="${esc(editing?.accountId || '')}" required /></label>
-              </div>
-              <label class="field">
-                <span>Cloudflare API Token（${editing?.savedApiToken ? '已保存，留空不改' : '必填'}）</span>
-                <input name="apiToken" type="password" ${editing?.savedApiToken ? '' : 'required'} placeholder="具备 Workers / D1 / R2 编辑权限" />
-              </label>
-              <div class="form-row-2">
-                <label class="field">
-                  <span>R2 S3 Access Key ID（可选，>100MB 直传）</span>
-                  <input name="r2AccessKeyId" placeholder="${editing?.savedR2AccessKey ? '已保存，留空不改' : '可选'}" />
-                </label>
-                <label class="field">
-                  <span>R2 S3 Secret Access Key（可选）</span>
-                  <input name="r2SecretAccessKey" type="password" placeholder="${editing?.savedR2SecretKey ? '已保存，留空不改' : '可选'}" />
-                </label>
-              </div>
-              ${canAutoLink ? `
-              <label class="check-row">
-                <input type="checkbox" name="autoLinkCurrent" checked />
-                <span>保存后自动关联到当前站点「${esc(activeInst.name)}」并尝试读取绑定</span>
-              </label>` : ''}
-              <div class="form-actions" style="justify-content:space-between">
-                <button type="button" id="cf-form-test-btn" class="btn btn-sm">测试当前 Token 权限</button>
-                <button type="submit" class="btn btn-primary">${editing ? '更新 CF 档案' : '保存新档案'}</button>
-              </div>
-              <div id="cf-form-test-result" class="hidden"></div>
-            </form>
-          </div>
-        </div>
-
-        <div>
-          <div class="guide-card">
-            <h3>一键创建 Cloudflare API Token</h3>
-            <ol class="guide-steps">
-              <li>点击下方直达链接 → 选择 <strong>Create Custom Token</strong>。</li>
-              <li>添加以下 3 条最小权限：
-                <div><code>Account · Workers Scripts · Edit</code></div>
-                <div><code>Account · D1 · Edit</code></div>
-                <div><code>Account · Workers R2 Storage · Edit</code></div>
-              </li>
-              <li>Account ID 可在 Cloudflare 控制台网址 <code>dash.cloudflare.com/&lt;32位ID&gt;/...</code> 中直接复制。</li>
-            </ol>
-            <div class="guide-links">
-              <a class="btn btn-primary btn-sm" href="${CF_TOKENS_URL}" target="_blank" rel="noreferrer">一键前往创建 API Token ↗</a>
-              <a class="btn btn-sm" href="${DOCS_DEPLOY}" target="_blank" rel="noreferrer">官网部署文档 ↗</a>
-            </div>
-          </div>
-
-          <div class="guide-card">
-            <h3>可选：创建 R2 S3 密钥（单文件 &gt;100MB 直传）</h3>
-            <ol class="guide-steps">
-              <li>前往 R2 API Tokens 页面，选择 <strong>Create API Token</strong>。</li>
-              <li>权限选 <strong>Object Read &amp; Write</strong>，作用范围限定为你的媒体 R2 桶。</li>
-              <li>复制生成的 Access Key ID 与 Secret Access Key 填入左侧即可。</li>
-            </ol>
-            <div class="guide-links">
-              <a class="btn btn-sm" href="${esc(r2TokenUrl)}" target="_blank" rel="noreferrer">前往创建 R2 S3 Token ↗</a>
-            </div>
-          </div>
-
-          <div class="guide-card">
-            <h3>命令行轮换 Token</h3>
-            <div class="code-copy-row"><code>${esc(cliToken)}</code><button type="button" class="btn btn-sm" data-copy="${esc(cliToken)}">复制</button></div>
-          </div>
+      <div class="settings-page-head">
+        <h1>${L('Cloudflare 凭据', 'Cloudflare Credentials')}</h1>
+        <div class="row-actions gap-xs">
+          <a class="btn btn-sm" href="${CF_TOKENS_URL}" target="_blank" rel="noreferrer">${L('创建 API Token ↗', 'Create API Token ↗')}</a>
+          <a class="btn btn-sm" href="${esc(r2TokenUrl)}" target="_blank" rel="noreferrer">${L('R2 S3 密钥 ↗', 'R2 S3 Token ↗')}</a>
+          <a class="btn btn-sm" href="${docsDeployUrl()}" target="_blank" rel="noreferrer">${L('部署文档 ↗', 'Docs ↗')}</a>
         </div>
       </div>
+
+      <section class="settings-group">
+        <div class="settings-group-head">
+          <h2>${L('已保存档案', 'Saved Profiles')}</h2>
+          ${editing ? `<button type="button" id="cf-new-btn" class="btn btn-sm">${L('新建档案', 'New Profile')}</button>` : ''}
+        </div>
+        ${cfProfiles.length ? cfProfiles.map((c) => {
+          const bound = instances.filter((i) => i.cfProfileId === c.id).map((i) => i.name);
+          return `
+            <div class="sub-item-card">
+              <div class="section-card-head" style="margin-bottom:4px">
+                <strong>${esc(c.name)}</strong>
+                <div class="row-actions gap-xs">
+                  <button type="button" class="btn btn-sm cf-test-btn" data-id="${esc(c.id)}" ${c.savedApiToken ? '' : 'disabled'}>${L('测试权限', 'Test Permissions')}</button>
+                  <button type="button" class="btn btn-sm cf-edit-btn" data-id="${esc(c.id)}">${L('编辑', 'Edit')}</button>
+                  <button type="button" class="btn btn-danger btn-sm cf-del-btn" data-id="${esc(c.id)}">${L('删除', 'Delete')}</button>
+                </div>
+              </div>
+              <div class="track-sub">
+                Account ID: <code>${esc(c.accountId)}</code> ·
+                API Token: ${c.savedApiToken ? L('已保存', 'Saved') : L('未配置', 'Not set')} ·
+                R2 S3: ${c.savedR2AccessKey && c.savedR2SecretKey ? L('已保存', 'Saved') : L('未配置', 'Not set')} ·
+                ${L('关联实例：', 'Used by: ')}${esc(bound.join(L('、', ', ')) || L('暂无', 'None'))}
+              </div>
+              <div class="cf-test-result hidden" data-test-result="${esc(c.id)}" style="margin-top:8px"></div>
+            </div>`;
+        }).join('') : `<div class="track-sub">${L('尚无 Cloudflare 档案，请在下方添加。同一账号下的多个实例可共享一份档案。', 'No Cloudflare profiles yet. Add one below — instances under the same CF account can share one profile.')}</div>`}
+      </section>
+
+      <section class="settings-group">
+        <div class="settings-group-head">
+          <h2>${editing ? `${L('编辑档案：', 'Edit Profile: ')}${esc(editing.name)}` : L('新增档案', 'Add Profile')}</h2>
+        </div>
+        <form id="cf-save-form" class="form-stack">
+          <div class="form-row-2">
+            <label class="field"><span>${L('档案名称', 'Profile Name')}</span><input name="name" value="${esc(editing?.name || '')}" placeholder="${esc(L('例如：主 Cloudflare 账号', 'e.g. Main Cloudflare Account'))}" required /></label>
+            <label class="field"><span>${L('Account ID（32 位十六进制）', 'Account ID (32-char hex)')}</span><input name="accountId" value="${esc(editing?.accountId || '')}" required /></label>
+          </div>
+          <label class="field">
+            <span>${L(`Cloudflare API Token（${editing?.savedApiToken ? '已保存，留空不改' : '必填'}）`, `Cloudflare API Token (${editing?.savedApiToken ? 'saved, leave blank to keep' : 'required'})`)}</span>
+            <input name="apiToken" type="password" ${editing?.savedApiToken ? '' : 'required'} placeholder="${esc(L('需 Workers Scripts / D1 / R2 Storage Edit 权限', 'Needs Workers Scripts / D1 / R2 Storage Edit'))}" />
+          </label>
+          <div class="form-row-2">
+            <label class="field">
+              <span>${L('R2 S3 Access Key ID（可选，>100MB 直传）', 'R2 S3 Access Key ID (optional, >100MB direct)')}</span>
+              <input name="r2AccessKeyId" placeholder="${esc(editing?.savedR2AccessKey ? L('已保存，留空不改', 'Saved, leave blank to keep') : L('可选', 'Optional'))}" />
+            </label>
+            <label class="field">
+              <span>${L('R2 S3 Secret Access Key（可选）', 'R2 S3 Secret Access Key (optional)')}</span>
+              <input name="r2SecretAccessKey" type="password" placeholder="${esc(editing?.savedR2SecretKey ? L('已保存，留空不改', 'Saved, leave blank to keep') : L('可选', 'Optional'))}" />
+            </label>
+          </div>
+          ${canAutoLink ? `
+          <label class="check-row">
+            <input type="checkbox" name="autoLinkCurrent" checked />
+            <span>${L(`保存后自动关联到当前站点「${esc(activeInst.name)}」并尝试读取绑定`, `Auto-link to "${esc(activeInst.name)}" and detect bindings after saving`)}</span>
+          </label>` : ''}
+          <div class="form-actions flex-between">
+            <button type="button" id="cf-form-test-btn" class="btn btn-sm">${L('测试当前 Token 权限', 'Test Token Permissions')}</button>
+            <button type="submit" class="btn btn-primary">${editing ? L('更新档案', 'Update Profile') : L('保存档案', 'Save Profile')}</button>
+          </div>
+          <div id="cf-form-test-result" class="hidden"></div>
+        </form>
+      </section>
+
+      <details class="section-card advanced-panel">
+        <summary class="advanced-summary">${L('命令行轮换 Token', 'Rotate Token via CLI')}</summary>
+        <div class="code-copy-row" style="margin-top:10px"><code>${esc(cliToken)}</code><button type="button" class="btn btn-sm" data-copy="${esc(cliToken)}">${L('复制', 'Copy')}</button></div>
+      </details>
     `;
     bindCopyButtons(panel);
 
@@ -480,17 +460,20 @@ export function createSettingsController(app) {
       const id = btn.dataset.id;
       const box = panel.querySelector(`[data-test-result="${id}"]`);
       btn.disabled = true;
-      btn.textContent = '检测中…';
+      btn.textContent = L('检测中…', 'Testing…');
       try {
         const res = await api('/api/ops/cf/test-permissions', { method: 'POST', body: { cfProfileId: id } });
         renderPermResult(box, res);
-        toast(res.ok ? '核心权限（Workers / D1 / R2）全部通过！' : '部分权限缺失，请查看下方检测结果。', res.ok ? 'info' : 'error');
+        toast(
+          res.ok ? L('核心权限（Workers / D1 / R2）全部通过！', 'Core permissions (Workers / D1 / R2) passed!') : L('部分权限缺失，请查看下方检测结果。', 'Some permissions are missing. Check the results below.'),
+          res.ok ? 'info' : 'error',
+        );
       } catch (err) {
         if (box) { box.classList.remove('hidden'); box.innerHTML = `<div class="readonly-box" style="color:var(--danger)">${esc(err.message)}</div>`; }
         toast(err.message, 'error');
       } finally {
         btn.disabled = false;
-        btn.textContent = '测试权限';
+        btn.textContent = L('测试权限', 'Test Permissions');
       }
     }));
 
@@ -509,19 +492,22 @@ export function createSettingsController(app) {
           r2SecretAccessKey: String(fd.get('r2SecretAccessKey') || '').trim(),
         }
         : (editing?.id ? { cfProfileId: editing.id } : null);
-      if (!body) return toast('请先填写 Account ID 和 API Token 再测试。', 'error');
+      if (!body) return toast(L('请先填写 Account ID 和 API Token 再测试。', 'Enter Account ID and API Token before testing.'), 'error');
       btn.disabled = true;
-      btn.textContent = '检测中…';
+      btn.textContent = L('检测中…', 'Testing…');
       try {
         const res = await api('/api/ops/cf/test-permissions', { method: 'POST', body });
         renderPermResult(box, res);
-        toast(res.ok ? '核心权限（Workers / D1 / R2）全部通过！' : '部分权限缺失，请查看下方检测结果。', res.ok ? 'info' : 'error');
+        toast(
+          res.ok ? L('核心权限（Workers / D1 / R2）全部通过！', 'Core permissions (Workers / D1 / R2) passed!') : L('部分权限缺失，请查看下方检测结果。', 'Some permissions are missing. Check the results below.'),
+          res.ok ? 'info' : 'error',
+        );
       } catch (err) {
         if (box) { box.classList.remove('hidden'); box.innerHTML = `<div class="readonly-box" style="color:var(--danger)">${esc(err.message)}</div>`; }
         toast(err.message, 'error');
       } finally {
         btn.disabled = false;
-        btn.textContent = '测试当前 Token 权限';
+        btn.textContent = L('测试当前 Token 权限', 'Test Token Permissions');
       }
     });
 
@@ -531,10 +517,14 @@ export function createSettingsController(app) {
       renderSettings('cf');
     }));
     panel.querySelectorAll('.cf-del-btn').forEach((btn) => btn.addEventListener('click', async () => {
-      if (!confirm('确定删除该 Cloudflare 凭据档案？关联实例将自动解除引用。')) return;
+      if (!await confirmDialog({
+        title: L('删除 Cloudflare 凭据档案', 'Delete Cloudflare Profile'),
+        message: L('确定删除该 Cloudflare 凭据档案？关联实例将自动解除引用。', 'Delete this Cloudflare profile? Linked instances will be unlinked automatically.'),
+        danger: true,
+      })) return;
       await api(`/api/cf-profiles/${btn.dataset.id}`, { method: 'DELETE' });
       if (editingCfId === btn.dataset.id) editingCfId = null;
-      toast('已删除 Cloudflare 凭据档案。');
+      toast(L('已删除 Cloudflare 凭据档案。', 'Cloudflare profile deleted.'));
       await app.refreshState();
       renderSettings('cf');
     }));
@@ -571,7 +561,7 @@ export function createSettingsController(app) {
                 r2Prefix: activeInst.r2Prefix || 'media',
               },
             });
-            linkedMsg = '并已自动关联到当前站点';
+            linkedMsg = L('并已自动关联到当前站点', ' and linked to current instance');
             try {
               const listRes = await api('/api/ops/cf/discover', {
                 method: 'POST',
@@ -583,12 +573,12 @@ export function createSettingsController(app) {
                   method: 'POST',
                   body: { cfProfileId: saved.profile.id, workerName: guessed, persist: true },
                 });
-                linkedMsg = `并已自动关联站点且读取「${guessed}」绑定`;
+                linkedMsg = L(`并已自动关联站点且读取「${guessed}」绑定`, `, linked to instance, and loaded "${guessed}" bindings`);
               }
             } catch { /* binding discovery is best-effort */ }
           } catch { /* keep saved CF profile even if auto-link fails */ }
         }
-        toast(editing ? 'CF 档案已更新。' : `CF 档案已保存${linkedMsg}。`);
+        toast(editing ? L('CF 档案已更新。', 'CF profile updated.') : L(`CF 档案已保存${linkedMsg}。`, `CF profile saved${linkedMsg}.`));
         editingCfId = null;
         await app.refreshState();
         renderSettings('cf');
@@ -604,52 +594,42 @@ export function createSettingsController(app) {
       ollama: { baseUrl: 'http://127.0.0.1:11434', model: 'qwen2.5:7b' },
     };
     panel.innerHTML = `
-      <div class="settings-grid">
-        <div class="section-card">
-          <div class="section-card-head">
-            <h2>本机 AI 服务配置</h2>
-            <span class="source-pill ${ai.model && (provider === 'ollama' || ai.savedApiKey) ? 'ok' : ''}">${ai.model && (provider === 'ollama' || ai.savedApiKey) ? '已就绪' : '未配置'}</span>
-          </div>
-          <form id="ai-config-form" class="form-stack">
+      <div class="settings-page-head">
+        <h1>${L('本机 AI 服务', 'Local AI Service')}</h1>
+        <span class="source-pill ${ai.model && (provider === 'ollama' || ai.savedApiKey) ? 'ok' : ''}">${ai.model && (provider === 'ollama' || ai.savedApiKey) ? L('已就绪', 'Ready') : L('未配置', 'Not configured')}</span>
+      </div>
+      <section class="settings-group">
+        <form id="ai-config-form" class="form-stack">
+          <label class="field">
+            <span>${L('服务类型', 'Provider')}</span>
+            <select name="provider" id="ai-provider-sel">
+              <option value="openai" ${provider === 'openai' ? 'selected' : ''}>${L('OpenAI 兼容接口（OpenAI / DeepSeek / SiliconFlow / 中转）', 'OpenAI-Compatible API (OpenAI / DeepSeek / SiliconFlow / Proxy)')}</option>
+              <option value="gemini" ${provider === 'gemini' ? 'selected' : ''}>Google Gemini API</option>
+              <option value="ollama" ${provider === 'ollama' ? 'selected' : ''}>${L('本地 Ollama（免 Key、零费用）', 'Local Ollama (no key, free)')}</option>
+            </select>
+          </label>
+          <div class="form-row-2">
             <label class="field">
-              <span>服务类型</span>
-              <select name="provider" id="ai-provider-sel">
-                <option value="openai" ${provider === 'openai' ? 'selected' : ''}>OpenAI 兼容接口（OpenAI / DeepSeek / SiliconFlow / 中转）</option>
-                <option value="gemini" ${provider === 'gemini' ? 'selected' : ''}>Google Gemini API</option>
-                <option value="ollama" ${provider === 'ollama' ? 'selected' : ''}>本地 Ollama（免 Key、零费用）</option>
-              </select>
-            </label>
-            <label class="field">
-              <span>接口地址（Base URL）</span>
+              <span>${L('接口地址（Base URL）', 'Base URL')}</span>
               <input name="baseUrl" id="ai-base-url" value="${esc(ai.baseUrl || presets[provider].baseUrl)}" required />
             </label>
             <label class="field">
-              <span>模型名称</span>
-              <input name="model" id="ai-model-input" value="${esc(ai.model || presets[provider].model)}" placeholder="例如 gpt-4o-mini / deepseek-chat / gemini-2.5-flash / qwen2.5:7b" required />
+              <span>${L('模型名称', 'Model Name')}</span>
+              <input name="model" id="ai-model-input" value="${esc(ai.model || presets[provider].model)}" placeholder="${esc(L('例如 gpt-4o-mini / deepseek-chat / gemini-2.5-flash', 'e.g. gpt-4o-mini / deepseek-chat / gemini-2.5-flash'))}" required />
             </label>
-            <label class="field">
-              <span>API Key（${provider === 'ollama' ? 'Ollama 本地无需填写' : (ai.savedApiKey ? '已安全保存至本机钥匙串，留空不改' : '必填')}）</span>
-              <input name="apiKey" id="ai-key-input" type="password" placeholder="${provider === 'ollama' ? '本地 Ollama 可留空' : '输入 API Key'}" />
-            </label>
-            <div class="form-actions" style="justify-content:space-between;flex-wrap:wrap">
-              <button type="button" id="ai-test-btn" class="btn btn-sm">测试 AI 连通性</button>
-              <button type="submit" class="btn btn-primary">保存 AI 配置</button>
-            </div>
-            <div id="ai-test-box" class="hidden"></div>
-          </form>
-        </div>
-
-        <div>
-          <div class="guide-card">
-            <h3>本机 AI 能力说明</h3>
-            <ol class="guide-steps">
-              <li>所有请求均由本机 Manager 直接发出，<strong>不经过 Cloudflare Worker</strong>，无 30 秒超时与 CPU 限制，多实例共用同一份配置。</li>
-              <li><strong>AI 批量判语种</strong>：在「曲库管理」或「批量入库」勾选歌曲点击「AI 判语种」，一次最多批量分析 20 首并先预览再写入。</li>
-              <li><strong>歌词本机 AI 翻译</strong>：在「曲库管理 → 歌词」批量刮削或单曲工作台里，自动调用本机 AI 翻译外语歌词并发布回实例。</li>
-            </ol>
           </div>
-        </div>
-      </div>
+          <label class="field">
+            <span>${L(`API Key（${provider === 'ollama' ? 'Ollama 本地无需填写' : (ai.savedApiKey ? '已安全保存至本机钥匙串，留空不改' : '必填')}）`, `API Key (${provider === 'ollama' ? 'not needed for local Ollama' : (ai.savedApiKey ? 'saved in system keychain, leave blank to keep' : 'required')})`)}</span>
+            <input name="apiKey" id="ai-key-input" type="password" placeholder="${esc(provider === 'ollama' ? L('本地 Ollama 可留空', 'Optional for local Ollama') : L('输入 API Key', 'Enter API Key'))}" />
+          </label>
+          <div class="track-sub">${L('请求由本机直发，不经 Worker，用于批量语种打标与歌词翻译，多实例共用。', 'Sent directly from your computer (bypassing Worker limits) for batch language tagging and lyrics translation, shared across instances.')}</div>
+          <div class="form-actions flex-between flex-wrap">
+            <button type="button" id="ai-test-btn" class="btn btn-sm">${L('测试 AI 连通性', 'Test Connection')}</button>
+            <button type="submit" class="btn btn-primary">${L('保存 AI 配置', 'Save AI Settings')}</button>
+          </div>
+          <div id="ai-test-box" class="hidden"></div>
+        </form>
+      </section>
     `;
 
     const provSel = document.getElementById('ai-provider-sel');
@@ -668,7 +648,7 @@ export function createSettingsController(app) {
       const box = document.getElementById('ai-test-box');
       const fd = new FormData(document.getElementById('ai-config-form'));
       btn.disabled = true;
-      btn.textContent = '测试中…';
+      btn.textContent = L('测试中…', 'Testing…');
       try {
         const res = await api('/api/ai/test', {
           method: 'POST',
@@ -681,9 +661,9 @@ export function createSettingsController(app) {
         });
         if (box) {
           box.classList.remove('hidden');
-          box.innerHTML = `<div class="readonly-box" style="color:var(--success)">✅ 连通性正常，模型回复：<code>${esc(res.reply)}</code></div>`;
+          box.innerHTML = `<div class="readonly-box" style="color:var(--success)">${L('✅ 连通性正常，模型回复：', '✅ Connection OK. Model reply: ')}<code>${esc(res.reply)}</code></div>`;
         }
-        toast('本机 AI 连通性测试通过！');
+        toast(L('本机 AI 连通性测试通过！', 'Local AI connection test passed!'));
       } catch (err) {
         if (box) {
           box.classList.remove('hidden');
@@ -692,7 +672,7 @@ export function createSettingsController(app) {
         toast(err.message, 'error');
       } finally {
         btn.disabled = false;
-        btn.textContent = '测试 AI 连通性';
+        btn.textContent = L('测试 AI 连通性', 'Test Connection');
       }
     });
 
@@ -709,7 +689,7 @@ export function createSettingsController(app) {
             apiKey: String(fd.get('apiKey') || '').trim() || undefined,
           },
         });
-        toast('本机 AI 服务配置已保存。');
+        toast(L('本机 AI 服务配置已保存。', 'Local AI settings saved.'));
         await app.refreshState();
         renderSettings('ai');
       } catch (err) { toast(err.message, 'error'); }
@@ -718,54 +698,64 @@ export function createSettingsController(app) {
 
   function renderInstancesTab(panel, instances, cfProfiles, activeInst) {
     const cfMap = new Map(cfProfiles.map((c) => [c.id, c]));
-    const cfOpts = ['<option value="">暂不关联 Cloudflare 档案</option>', ...cfProfiles.map(
+    const cfOpts = [`<option value="">${L('暂不关联 Cloudflare 档案', 'No Cloudflare profile')}</option>`, ...cfProfiles.map(
       (c) => `<option value="${esc(c.id)}">${esc(c.name)}</option>`,
     )].join('');
 
     panel.innerHTML = `
-      <div class="settings-grid">
-        <div class="section-card">
-          <div class="section-card-head"><h2>已保存实例（${instances.length}）</h2></div>
-          ${instances.map((inst) => {
-            const isCurrent = activeInst?.id === inst.id;
-            const cf = inst.cfProfileId ? cfMap.get(inst.cfProfileId) : null;
-            return `
-              <div class="sub-item-card">
-                <div class="section-card-head" style="margin-bottom:4px">
-                  <strong>${esc(inst.name)} ${isCurrent ? '<span class="source-pill ok">当前</span>' : ''}</strong>
-                  <div class="row-actions" style="gap:6px">
-                    ${!isCurrent ? `<button type="button" class="btn btn-sm inst-ops-btn" data-id="${esc(inst.id)}">运维直连</button>` : ''}
-                    ${!isCurrent ? `<button type="button" class="btn btn-primary btn-sm inst-switch-btn" data-id="${esc(inst.id)}">切换连接</button>` : ''}
-                    ${!isCurrent ? `<button type="button" class="btn btn-danger btn-sm inst-del-btn" data-id="${esc(inst.id)}">删除</button>` : ''}
-                  </div>
-                </div>
-                <div class="track-sub">${esc(inst.baseUrl)} · 管理员：${esc(inst.username || '未填')} · L2：${inst.savedSetupSecret ? '已配置' : '未配置'} · CF：${esc(cf?.name || '未关联')}</div>
-              </div>`;
-          }).join('')}
-        </div>
-
-        <div class="section-card">
-          <div class="section-card-head"><h3>新增实例档案</h3></div>
-          <form id="new-inst-form" class="form-stack">
-            <label class="field"><span>实例名称</span><input name="name" placeholder="例如：测试站 / 家庭站" required /></label>
-            <label class="field"><span>实例地址</span><input name="baseUrl" type="url" placeholder="https://..." required /></label>
-            <label class="field"><span>管理员用户名</span><input name="username" required /></label>
-            <label class="field"><span>管理员密码</span><input name="password" type="password" required /></label>
-            <label class="field"><span>关联 Cloudflare 档案（可选）</span><select name="cfProfileId">${cfOpts}</select></label>
-            <div class="form-actions">
-              <button type="submit" class="btn btn-primary">添加实例</button>
-            </div>
-          </form>
-        </div>
+      <div class="settings-page-head">
+        <h1>${L('多实例管理', 'Instances')}</h1>
       </div>
+
+      <section class="settings-group">
+        <div class="settings-group-head"><h2>${L(`已保存实例（${instances.length}）`, `Saved Instances (${instances.length})`)}</h2></div>
+        ${instances.map((inst) => {
+          const isCurrent = activeInst?.id === inst.id;
+          const cf = inst.cfProfileId ? cfMap.get(inst.cfProfileId) : null;
+          return `
+            <div class="sub-item-card">
+              <div class="section-card-head" style="margin-bottom:4px">
+                <strong>${esc(inst.name)} ${isCurrent ? `<span class="source-pill ok">${L('当前', 'Active')}</span>` : ''}</strong>
+                <div class="row-actions gap-xs">
+                  ${!isCurrent ? `<button type="button" class="btn btn-sm inst-ops-btn" data-id="${esc(inst.id)}">${L('运维直连', 'Ops Mode')}</button>` : ''}
+                  ${!isCurrent ? `<button type="button" class="btn btn-primary btn-sm inst-switch-btn" data-id="${esc(inst.id)}">${L('切换连接', 'Switch')}</button>` : ''}
+                  ${!isCurrent ? `<button type="button" class="btn btn-danger btn-sm inst-del-btn" data-id="${esc(inst.id)}">${L('删除', 'Delete')}</button>` : ''}
+                </div>
+              </div>
+              <div class="track-sub">${esc(inst.baseUrl)} · ${L('管理员：', 'Admin: ')}${esc(inst.username || L('未填', 'None'))} · CF: ${esc(cf?.name || L('未关联', 'None'))}</div>
+            </div>`;
+        }).join('')}
+      </section>
+
+      <section class="settings-group">
+        <div class="settings-group-head"><h2>${L('新增实例档案', 'Add Instance')}</h2></div>
+        <form id="new-inst-form" class="form-stack">
+          <div class="form-row-2">
+            <label class="field"><span>${L('实例名称', 'Instance Name')}</span><input name="name" placeholder="${esc(L('例如：测试站 / 家庭站', 'e.g. Staging / Home'))}" required /></label>
+            <label class="field"><span>${L('实例地址', 'Instance URL')}</span><input name="baseUrl" type="url" placeholder="https://..." required /></label>
+          </div>
+          <div class="form-row-2">
+            <label class="field"><span>${L('管理员用户名', 'Admin Username')}</span><input name="username" required /></label>
+            <label class="field"><span>${L('管理员密码', 'Admin Password')}</span><input name="password" type="password" required /></label>
+          </div>
+          <label class="field"><span>${L('关联 Cloudflare 档案（可选）', 'Linked Cloudflare Profile (optional)')}</span><select name="cfProfileId">${cfOpts}</select></label>
+          <div class="form-actions">
+            <button type="submit" class="btn btn-primary">${L('添加实例', 'Add Instance')}</button>
+          </div>
+        </form>
+      </section>
     `;
 
     panel.querySelectorAll('.inst-ops-btn').forEach((btn) => btn.addEventListener('click', () => app.connectOps?.({ instanceId: btn.dataset.id }, 'worker')));
     panel.querySelectorAll('.inst-switch-btn').forEach((btn) => btn.addEventListener('click', () => app.switchInstance(btn.dataset.id)));
     panel.querySelectorAll('.inst-del-btn').forEach((btn) => btn.addEventListener('click', async () => {
-      if (!confirm('确定删除该实例档案及其本地保存的密钥？')) return;
+      if (!await confirmDialog({
+        title: L('删除实例档案', 'Delete Instance'),
+        message: L('确定删除该实例档案及其本地保存的密钥？', 'Delete this instance profile and its locally saved credentials?'),
+        danger: true,
+      })) return;
       await api(`/api/instances/${btn.dataset.id}`, { method: 'DELETE' });
-      toast('已删除实例档案。');
+      toast(L('已删除实例档案。', 'Instance deleted.'));
       await app.refreshState();
       renderSettings('instances');
     }));
@@ -783,7 +773,7 @@ export function createSettingsController(app) {
             cfProfileId: fd.get('cfProfileId') || null,
           },
         });
-        toast('实例档案已添加，可随时切换连接。');
+        toast(L('实例档案已添加，可随时切换连接。', 'Instance added. You can switch to it anytime.'));
         await app.refreshState();
         renderSettings('instances');
       } catch (err) { toast(err.message, 'error'); }
@@ -795,31 +785,71 @@ export function createSettingsController(app) {
       api('/api/loudness/check').catch(() => ({ available: false })),
       api('/api/ops/backups').catch(() => ({ directory: '' })),
     ]);
-    const currentTheme = document.documentElement.dataset.theme === 'dark' ? '深色' : '浅色';
+    const state = app.getState();
+    const currentTheme = document.documentElement.dataset.theme === 'dark' ? L('深色', 'Dark') : L('浅色', 'Light');
+    const currentLangLabel = getLang() === 'zh' ? '简体中文' : 'English';
     panel.innerHTML = `
-      <div class="section-card">
-        <div class="section-card-head">
-          <h3>界面外观</h3>
-          <button type="button" id="local-theme-btn" class="btn btn-sm">切换主题（当前：${currentTheme}）</button>
-        </div>
-        <div class="track-sub">沿用 FlareTune Web 明暗主题令牌，默认跟随系统外观。</div>
+      <div class="settings-page-head">
+        <h1>${L('常规与环境', 'General & Environment')}</h1>
       </div>
-      <div class="section-card">
-        <div class="section-card-head"><h3>本机环境</h3></div>
-        <div class="form-stack">
-          <div>FFmpeg 响度引擎：<strong>${ffmpeg.available ? `可用（${esc(ffmpeg.version)}）` : '未检测到（安装 FFmpeg 或设置 FLARETUNE_FFMPEG）'}</strong></div>
-          <div>本地 D1 备份目录：<code>${esc(backups.directory || '—')}</code></div>
+
+      <section class="settings-group">
+        <div class="settings-group-head"><h2>${L('偏好设置', 'Preferences')}</h2></div>
+        <div class="settings-row">
+          <div class="settings-row-meta">
+            <div class="settings-row-title">${L('界面外观', 'Appearance')}</div>
+            <div class="track-sub">${L('沿用 FlareTune Web 明暗主题令牌，默认跟随系统外观。', 'Uses FlareTune Web light/dark tokens and follows your system theme by default.')}</div>
+          </div>
+          <button type="button" id="local-theme-btn" class="btn btn-sm">${L(`切换主题（${currentTheme}）`, `Toggle Theme (${currentTheme})`)}</button>
         </div>
-      </div>
+        <div class="settings-row">
+          <div class="settings-row-meta">
+            <div class="settings-row-title">${L('界面语言', 'Language')}</div>
+            <div class="track-sub">${L('支持简体中文与 English 实时切换。', 'Switch between English and 简体中文 instantly.')}</div>
+          </div>
+          <button type="button" id="local-lang-btn" class="btn btn-sm">${L(`切换语言（${currentLangLabel}）`, `Switch Language (${currentLangLabel})`)}</button>
+        </div>
+        <div class="settings-row">
+          <div class="settings-row-meta">
+            <div class="settings-row-title">${L('版本与更新', 'Version & Updates')}</div>
+            <div class="track-sub">${L(`当前版本 v${esc(state.version || '1.1.1')}`, `Current version v${esc(state.version || '1.1.1')}`)}</div>
+          </div>
+          <button type="button" id="local-update-btn" class="btn btn-sm">${L('检查更新', 'Check Updates')}</button>
+        </div>
+      </section>
+
+      <section class="settings-group">
+        <div class="settings-group-head"><h2>${L('本机环境', 'Local Environment')}</h2></div>
+        <div class="settings-row">
+          <div class="settings-row-meta">
+            <div class="settings-row-title">${L('FFmpeg 响度引擎', 'FFmpeg Loudness Engine')}</div>
+            <div class="track-sub">${ffmpeg.available ? L(`可用（${esc(ffmpeg.version)}）`, `Available (${esc(ffmpeg.version)})`) : L('未检测到（安装 FFmpeg 或设置 FLARETUNE_FFMPEG）', 'Not detected (install FFmpeg or set FLARETUNE_FFMPEG)')}</div>
+          </div>
+          <span class="source-pill ${ffmpeg.available ? 'ok' : ''}">${ffmpeg.available ? L('已就绪', 'Ready') : L('未安装', 'Not found')}</span>
+        </div>
+        <div class="settings-row">
+          <div class="settings-row-meta">
+            <div class="settings-row-title">${L('本地 D1 备份目录', 'Local D1 Backup Directory')}</div>
+            <div class="track-sub"><code>${esc(backups.directory || '—')}</code></div>
+          </div>
+        </div>
+      </section>
     `;
     document.getElementById('local-theme-btn')?.addEventListener('click', () => {
       app.toggleTheme();
       renderSettings('local');
     });
+    document.getElementById('local-lang-btn')?.addEventListener('click', () => {
+      app.toggleLang();
+      renderSettings('local');
+    });
+    document.getElementById('local-update-btn')?.addEventListener('click', () => {
+      app.openUpdateDialog?.();
+    });
   }
 
   function tasksSignature(list) {
-    return list.map((t) => `${t.id}:${t.status}:${t.done}/${t.total}:${t.logs?.length || 0}:${t.error || ''}`).join('|');
+    return `${getLang()}|` + list.map((t) => `${t.id}:${t.status}:${t.done}/${t.total}:${t.logs?.length || 0}:${t.error || ''}`).join('|');
   }
 
   function renderTasksList(list, { force = false } = {}) {
@@ -837,8 +867,8 @@ export function createSettingsController(app) {
 
     main.innerHTML = `
       <div class="page-header">
-        <h1>后台任务队列</h1>
-        <button type="button" id="tasks-refresh-btn" class="btn btn-sm">刷新</button>
+        <h1>${L('后台任务队列', 'Background Task Queue')}</h1>
+        <button type="button" id="tasks-refresh-btn" class="btn btn-sm">${L('刷新', 'Refresh')}</button>
       </div>
       <div id="tasks-list-wrap">
         ${list.length ? list.map((t) => {
@@ -849,18 +879,18 @@ export function createSettingsController(app) {
               <div class="section-card-head">
                 <div>
                   <strong>${esc(t.title)}</strong>
-                  <div class="track-sub">开始于 ${esc(formatDateTime(t.createdAt))}${t.finishedAt ? ` · 结束于 ${esc(formatDateTime(t.finishedAt))}` : ''}</div>
+                  <div class="track-sub">${L('开始于 ', 'Started ')}${esc(formatDateTime(t.createdAt))}${t.finishedAt ? `${L(' · 结束于 ', ' · Finished ')}${esc(formatDateTime(t.finishedAt))}` : ''}</div>
                 </div>
                 <div class="row-actions">
                   <span class="source-pill ${st.cls}">${esc(st.label)} · ${t.done || 0}/${t.total || '?'}</span>
-                  ${t.status === 'running' ? `<button type="button" class="btn btn-danger btn-sm cancel-task-btn" data-id="${esc(t.id)}">取消</button>` : ''}
+                  ${t.status === 'running' ? `<button type="button" class="btn btn-danger btn-sm cancel-task-btn" data-id="${esc(t.id)}">${L('取消', 'Cancel')}</button>` : ''}
                 </div>
               </div>
               ${t.status === 'running' ? `<div class="task-dock-track" style="margin-bottom:10px;height:5px"><div class="task-dock-fill" style="width:${pct || 25}%"></div></div>` : ''}
               ${t.error ? `<div class="form-error" style="margin-bottom:8px">${esc(t.error)}</div>` : ''}
-              ${t.logs?.length ? `<div class="log-box" data-task-log="${esc(t.id)}">${esc(t.logs.map((l) => l.message).join('\n'))}</div>` : '<div class="track-sub">暂无日志输出。</div>'}
+              ${t.logs?.length ? `<div class="log-box" data-task-log="${esc(t.id)}">${esc(t.logs.map((l) => l.message).join('\n'))}</div>` : `<div class="track-sub">${L('暂无日志输出。', 'No log output yet.')}</div>`}
             </div>`;
-        }).join('') : '<div class="empty-state">当前实例暂无后台任务记录。</div>'}
+        }).join('') : `<div class="empty-state">${L('当前实例暂无后台任务记录。', 'No background tasks for this instance yet.')}</div>`}
       </div>
     `;
 
@@ -872,7 +902,7 @@ export function createSettingsController(app) {
     document.getElementById('tasks-refresh-btn')?.addEventListener('click', () => showTasksView());
     main.querySelectorAll('.cancel-task-btn').forEach((btn) => btn.addEventListener('click', async () => {
       await api(`/api/tasks/${btn.dataset.id}/cancel`, { method: 'POST' });
-      toast('已请求取消任务。');
+      toast(L('已请求取消任务。', 'Task cancellation requested.'));
       showTasksView();
       app.refreshTasks();
     }));

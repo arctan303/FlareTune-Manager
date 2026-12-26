@@ -38,6 +38,7 @@ function emptyStore() {
     cfProfiles: [],
     aiConfig: { ...DEFAULT_AI_CONFIG },
     ingestPrefs: { folderLangEnabled: false, folderLangMap: { ...DEFAULT_FOLDER_LANG_MAP } },
+    uiPrefs: { tableColumns: {} },
   };
 }
 
@@ -59,6 +60,13 @@ function normalizeStore(raw) {
           : { ...DEFAULT_FOLDER_LANG_MAP },
       }
       : { folderLangEnabled: false, folderLangMap: { ...DEFAULT_FOLDER_LANG_MAP } },
+    uiPrefs: raw.uiPrefs && typeof raw.uiPrefs === 'object'
+      ? {
+        tableColumns: raw.uiPrefs.tableColumns && typeof raw.uiPrefs.tableColumns === 'object'
+          ? raw.uiPrefs.tableColumns
+          : {},
+      }
+      : { tableColumns: {} },
   };
 }
 
@@ -82,6 +90,52 @@ export class ManagerStore {
     const tempPath = `${this.path}.${randomUUID()}.tmp`;
     await writeFile(tempPath, JSON.stringify(normalizeStore(data), null, 2), { mode: 0o600 });
     await rename(tempPath, this.path);
+  }
+
+  async getUiPrefs() {
+    return (await this.load()).uiPrefs;
+  }
+
+  async saveUiPrefs(patch = {}) {
+    const SAFE_KEY = /^[a-z0-9_-]{1,64}$/iu;
+    const isSafeKey = (k) => typeof k === 'string' && SAFE_KEY.test(k) && !['__proto__', 'constructor', 'prototype'].includes(k.toLowerCase());
+    const data = await this.load();
+    const prev = data.uiPrefs?.tableColumns || {};
+    const incoming = patch.tableColumns && typeof patch.tableColumns === 'object' ? patch.tableColumns : {};
+    const nextTables = Object.create(null);
+    for (const [k, v] of Object.entries(prev)) {
+      if (isSafeKey(k)) nextTables[k] = v;
+    }
+    for (const [key, val] of Object.entries(incoming)) {
+      if (!isSafeKey(key)) continue;
+      if (val === null) {
+        delete nextTables[key];
+      } else if (val && typeof val === 'object') {
+        if (!Object.hasOwn(nextTables, key) && Object.keys(nextTables).length >= 32) continue;
+        const order = Array.isArray(val.order) ? val.order.filter(isSafeKey).slice(0, 24) : undefined;
+        const hidden = Array.isArray(val.hidden) ? val.hidden.filter(isSafeKey).slice(0, 24) : undefined;
+        const widths = Object.create(null);
+        if (val.widths && typeof val.widths === 'object') {
+          let count = 0;
+          for (const [ck, cw] of Object.entries(val.widths)) {
+            if (count >= 32) break;
+            const n = Number(cw);
+            if (isSafeKey(ck) && Number.isFinite(n) && n >= 48 && n <= 1200) {
+              widths[ck] = Math.round(n);
+              count += 1;
+            }
+          }
+        }
+        nextTables[key] = {
+          ...(order ? { order } : {}),
+          ...(hidden ? { hidden } : {}),
+          widths: { ...widths },
+        };
+      }
+    }
+    data.uiPrefs = { tableColumns: { ...nextTables } };
+    await this.persist(data);
+    return data.uiPrefs;
   }
 
   async listInstances() {
