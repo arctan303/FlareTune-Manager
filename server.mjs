@@ -5,7 +5,7 @@ import { dirname, join, relative, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { MANAGER_VERSION } from './core.mjs';
 import { pickLang, requestLang } from './i18n.mjs';
-import { testLocalAiConnection } from './ai.mjs';
+import { fetchLocalAiModels, testLocalAiConnection } from './ai.mjs';
 import { ManagerStore, defaultBackupsDir } from './store.mjs';
 import { RemoteInstance } from './remote.mjs';
 import { LocalFolder } from './localFolder.mjs';
@@ -140,17 +140,57 @@ export async function createManagerServer({
         const result = await store.saveAiConfig(await readJson(request));
         return json(response, 200, result);
       }
+      if (url.pathname === '/api/ai/plans' && method === 'POST') {
+        const result = await store.saveAiPlan(await readJson(request));
+        return json(response, 200, result);
+      }
+      const aiPlanRoute = /^\/api\/ai\/plans\/([a-zA-Z0-9_-]{1,80})$/u.exec(url.pathname);
+      if (aiPlanRoute && method === 'DELETE') {
+        const result = await store.deleteAiPlan(aiPlanRoute[1]);
+        return json(response, 200, result);
+      }
+      if (url.pathname === '/api/ai/models' && method === 'POST') {
+        const body = await readJson(request);
+        const saved = await store.getAiConfig();
+        const plan = body.planId ? (saved.plans || []).find((p) => p.id === body.planId) : null;
+        const config = {
+          provider: body.provider || plan?.provider || saved.provider,
+          kind: body.kind || plan?.kind || saved.kind,
+          protocol: body.protocol || plan?.protocol || saved.protocol,
+          baseUrl: body.baseUrl !== undefined ? body.baseUrl : (plan?.baseUrl ?? saved.baseUrl),
+        };
+        const apiKey = body.apiKey
+          ? String(body.apiKey).trim()
+          : (plan?.savedApiKey ? await store.getAiApiKey(plan.id) : (body.planId ? '' : (saved.savedApiKey ? await store.getAiApiKey() : '')));
+        const result = await fetchLocalAiModels({ config, apiKey, fetchImpl });
+        return json(response, 200, result);
+      }
       if (url.pathname === '/api/ai/test' && method === 'POST') {
         const body = await readJson(request);
         const saved = await store.getAiConfig();
+        const plan = body.planId ? (saved.plans || []).find((p) => p.id === body.planId) : null;
         const config = {
-          provider: body.provider || saved.provider,
-          baseUrl: body.baseUrl !== undefined ? body.baseUrl : saved.baseUrl,
-          model: body.model !== undefined ? body.model : saved.model,
+          provider: body.provider || plan?.provider || saved.provider,
+          kind: body.kind || plan?.kind || saved.kind,
+          protocol: body.protocol || plan?.protocol || saved.protocol,
+          baseUrl: body.baseUrl !== undefined ? body.baseUrl : (plan?.baseUrl ?? saved.baseUrl),
+          model: body.model !== undefined ? body.model : (plan?.model ?? saved.model),
         };
-        const apiKey = body.apiKey ? String(body.apiKey).trim() : (saved.savedApiKey ? await store.getAiApiKey() : '');
+        const apiKey = body.apiKey
+          ? String(body.apiKey).trim()
+          : (plan?.savedApiKey ? await store.getAiApiKey(plan.id) : (body.planId ? '' : (saved.savedApiKey ? await store.getAiApiKey() : '')));
         const result = await testLocalAiConnection({ config, apiKey, fetchImpl });
         return json(response, 200, result);
+      }
+      if (url.pathname === '/api/ai/worker-plans' && method === 'GET') {
+        if (!session || session.mode !== 'admin') {
+          return json(response, 401, {
+            error: t('请先登录站点管理员账号后再读取 Worker 的 AI 方案。', 'Sign in as site admin before importing Worker AI plans.'),
+            code: 'ADMIN_LOGIN_REQUIRED',
+          });
+        }
+        const data = await session.remote.listAiPlans();
+        return json(response, 200, { plans: Array.isArray(data?.plans) ? data.plans : [] });
       }
       if (url.pathname === '/api/ingest/prefs' && method === 'POST') {
         const ingestPrefs = await store.saveIngestPrefs(await readJson(request));
@@ -299,6 +339,23 @@ export async function createManagerServer({
           if (!instanceId) return json(response, 401, { error: t('请先连接一个 FlareTune 实例。', 'Please connect to a FlareTune instance first.') });
           return json(response, 200, { tasks: tasks.list(instanceId) });
         }
+        if (url.pathname === '/api/tasks' && method === 'DELETE') {
+          const instanceId = session?.instanceId
+            || url.searchParams.get('instanceId')
+            || request.headers['x-flaretune-instance-id']
+            || '';
+          if (!instanceId) return json(response, 401, { error: t('请先连接一个 FlareTune 实例。', 'Please connect to a FlareTune instance first.') });
+          const removed = tasks.clearFinished(instanceId);
+          return json(response, 200, { ok: true, removed });
+        }
+        const taskDelete = /^\/api\/tasks\/([0-9a-f-]{36})$/u.exec(url.pathname);
+        if (taskDelete && method === 'DELETE') {
+          if (!session && !url.searchParams.get('instanceId') && !request.headers['x-flaretune-instance-id']) {
+            return json(response, 401, { error: t('请先连接一个 FlareTune 实例。', 'Please connect to a FlareTune instance first.') });
+          }
+          const ok = tasks.remove(taskDelete[1]);
+          return json(response, 200, { ok });
+        }
         const taskCancel = /^\/api\/tasks\/([0-9a-f-]{36})\/cancel$/u.exec(url.pathname);
         if (taskCancel && method === 'POST') {
           if (!session && !url.searchParams.get('instanceId') && !request.headers['x-flaretune-instance-id']) {
@@ -326,7 +383,7 @@ export async function createManagerServer({
         }
 
         const handledCatalog = await handleCatalogRoutes({
-          request, response, url, session, store, tasks, json, readJson,
+          request, response, url, session, store, tasks, fetchImpl, json, readJson,
         });
         if (handledCatalog) return;
 
@@ -366,12 +423,12 @@ export async function createManagerServer({
         response.destroy();
         return;
       }
-      const status = error?.upstreamStatus === 401 ? 401
+      const status = error?.status || (error?.upstreamStatus === 401 ? 401
         : error?.upstreamStatus === 403 ? 403
           : error?.upstreamStatus === 404 ? 404
             : error?.upstreamStatus === 409 ? 409
               : error?.upstreamStatus === 422 ? 422
-                : error?.upstreamStatus === 503 ? 503 : 400;
+                : error?.upstreamStatus === 503 ? 503 : 400);
       return json(response, status, {
         error: error?.message || t('操作失败。', 'Operation failed.'),
         ...(error?.code ? { code: error.code } : {}),

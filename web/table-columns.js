@@ -21,6 +21,11 @@ function saveLocalStore() {
   } catch { /* ignore storage quota errors */ }
 }
 
+export function scrollTableToTop(box) {
+  const wrap = box?.querySelector?.('.table-wrap');
+  if (wrap) wrap.scrollTop = 0;
+}
+
 export function hydrateTableColumns(serverMap) {
   if (!serverMap || typeof serverMap !== 'object') return;
   const local = loadLocalStore();
@@ -36,6 +41,18 @@ function scheduleServerSync(tableKey, value) {
     for (const k of Object.keys(pendingSync)) delete pendingSync[k];
     api('/api/ui/prefs', { method: 'POST', body: { tableColumns: payload } }).catch(() => {});
   }, 260);
+}
+
+export function preserveTableScroll(box, renderFn) {
+  const prevWrap = box?.querySelector('.table-wrap');
+  const prevTop = prevWrap ? prevWrap.scrollTop : 0;
+  const prevLeft = prevWrap ? prevWrap.scrollLeft : 0;
+  renderFn();
+  const nextWrap = box?.querySelector('.table-wrap');
+  if (nextWrap) {
+    nextWrap.scrollTop = prevTop;
+    nextWrap.scrollLeft = prevLeft;
+  }
 }
 
 export function createTableColumns(tableKey, defs) {

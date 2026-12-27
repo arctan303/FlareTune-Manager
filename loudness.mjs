@@ -13,12 +13,21 @@ const exec = promisify(execFile);
 
 export const defaultFfmpegPath = () => process.env.FLARETUNE_FFMPEG || 'ffmpeg';
 
-export async function checkFfmpeg(ffmpeg = defaultFfmpegPath()) {
+const ffmpegCheckCache = new Map();
+
+export async function checkFfmpeg(ffmpeg = defaultFfmpegPath(), { force = false } = {}) {
+  const key = String(ffmpeg || 'ffmpeg');
+  const cached = !force ? ffmpegCheckCache.get(key) : null;
+  if (cached && cached.expiresAt > Date.now()) return cached.value;
   try {
     const { stdout } = await exec(ffmpeg, ['-version'], { windowsHide: true, timeout: 5000 });
-    return { available: true, version: String(stdout || '').split(/\r?\n/u)[0] || 'ffmpeg' };
+    const value = { available: true, version: String(stdout || '').split(/\r?\n/u)[0] || 'ffmpeg' };
+    ffmpegCheckCache.set(key, { value, expiresAt: Date.now() + 10 * 60_000 });
+    return value;
   } catch {
-    return { available: false, version: '' };
+    const value = { available: false, version: '' };
+    ffmpegCheckCache.set(key, { value, expiresAt: Date.now() + 30_000 });
+    return value;
   }
 }
 

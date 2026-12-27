@@ -1,5 +1,26 @@
-import { api, confirmDialog, esc, formatDateTime, taskStatusMeta, toast } from './api.js';
+import { ICONS, api, confirmDialog, esc, formatDateTime, taskStatusMeta, toast, withSpin } from './api.js';
 import { L, getLang } from './i18n.js';
+
+const AI_SOURCES_UI = {
+  deepseek: { label: () => 'DeepSeek', protocol: 'chat_completions', urls: { chat_completions: 'https://api.deepseek.com', responses: 'https://api.deepseek.com', anthropic_messages: 'https://api.deepseek.com/anthropic/v1' } },
+  openai: { label: () => 'OpenAI', protocol: 'responses', urls: { chat_completions: 'https://api.openai.com/v1', responses: 'https://api.openai.com/v1' } },
+  anthropic: { label: () => 'Anthropic', protocol: 'anthropic_messages', urls: { anthropic_messages: 'https://api.anthropic.com/v1' } },
+  gemini: { label: () => 'Gemini', protocol: 'gemini_native', urls: { gemini_native: 'https://generativelanguage.googleapis.com/v1beta', chat_completions: 'https://generativelanguage.googleapis.com/v1beta/openai' } },
+  ollama: { label: () => L('本地 Ollama（免 Key）', 'Local Ollama (No Key)'), protocol: 'ollama', urls: { ollama: 'http://127.0.0.1:11434', chat_completions: 'http://127.0.0.1:11434/v1' } },
+  custom: { label: () => L('自定义源', 'Custom'), protocol: 'chat_completions', urls: {} },
+};
+
+const AI_PROTOCOLS_UI = {
+  chat_completions: () => 'Chat Completions',
+  responses: () => 'Responses',
+  anthropic_messages: () => 'Anthropic Messages',
+  gemini_native: () => L('Gemini 原生', 'Gemini Native'),
+  ollama: () => L('Ollama 本地', 'Ollama Local'),
+};
+
+function aiDefaultUrl(kind, protocol) {
+  return AI_SOURCES_UI[kind]?.urls?.[protocol] || AI_SOURCES_UI[kind]?.urls?.[AI_SOURCES_UI[kind]?.protocol] || '';
+}
 
 const CF_TOKENS_URL = 'https://dash.cloudflare.com/profile/api-tokens';
 const CF_DASH_URL = 'https://dash.cloudflare.com/';
@@ -383,7 +404,7 @@ export function createSettingsController(app) {
                 <strong>${esc(c.name)}</strong>
                 <div class="row-actions gap-xs">
                   <button type="button" class="btn btn-sm cf-test-btn" data-id="${esc(c.id)}" ${c.savedApiToken ? '' : 'disabled'}>${L('测试权限', 'Test Permissions')}</button>
-                  <button type="button" class="btn btn-sm cf-edit-btn" data-id="${esc(c.id)}">${L('编辑', 'Edit')}</button>
+                  <button type="button" class="icon-btn icon-btn-row cf-edit-btn" data-id="${esc(c.id)}" title="${esc(L('编辑档案', 'Edit Profile'))}" aria-label="${esc(L(`编辑 · ${c.name}`, `Edit · ${c.name}`))}">${ICONS.pencil}</button>
                   <button type="button" class="btn btn-danger btn-sm cf-del-btn" data-id="${esc(c.id)}">${L('删除', 'Delete')}</button>
                 </div>
               </div>
@@ -586,114 +607,423 @@ export function createSettingsController(app) {
     });
   }
 
-  function renderAiTab(panel, ai) {
-    const provider = ai.provider || 'openai';
-    const presets = {
-      openai: { baseUrl: 'https://api.openai.com/v1', model: 'gpt-4o-mini' },
-      gemini: { baseUrl: 'https://generativelanguage.googleapis.com/v1beta', model: 'gemini-2.5-flash' },
-      ollama: { baseUrl: 'http://127.0.0.1:11434', model: 'qwen2.5:7b' },
+  function openAiPlanDialog(plan = null, prefill = null) {
+    const isEdit = Boolean(plan?.id);
+    const draft = {
+      name: prefill?.name ?? plan?.name ?? '',
+      kind: prefill?.kind ?? plan?.kind ?? 'deepseek',
+      protocol: prefill?.protocol ?? plan?.protocol ?? AI_SOURCES_UI[prefill?.kind || plan?.kind || 'deepseek']?.protocol ?? 'chat_completions',
+      baseUrl: prefill?.baseUrl ?? plan?.baseUrl ?? '',
+      model: prefill?.model ?? plan?.model ?? '',
     };
-    panel.innerHTML = `
-      <div class="settings-page-head">
-        <h1>${L('本机 AI 服务', 'Local AI Service')}</h1>
-        <span class="source-pill ${ai.model && (provider === 'ollama' || ai.savedApiKey) ? 'ok' : ''}">${ai.model && (provider === 'ollama' || ai.savedApiKey) ? L('已就绪', 'Ready') : L('未配置', 'Not configured')}</span>
-      </div>
-      <section class="settings-group">
-        <form id="ai-config-form" class="form-stack">
+    const isOllama = (k, p) => k === 'ollama' || p === 'ollama';
+
+    app.openDialog(
+      isEdit ? L(`配置 AI 方案 · ${plan.name}`, `Configure AI Plan · ${plan.name}`) : (prefill ? L('导入站点 AI 方案', 'Import Worker AI Plan') : L('添加本机 AI 方案', 'Add Local AI Plan')),
+      `
+        <form id="ai-plan-form" class="form-stack">
+          ${prefill ? `<div class="notice-banner" style="margin-bottom:0"><span class="track-sub">${L('已从当前站点自动填入供应商、协议、地址与模型。出于安全考虑站点不返回明文密钥，请补充一次 API Key 存入本机钥匙串。', 'Imported provider, protocol, base URL, and model from your Worker. Workers never expose plaintext keys—enter the API Key once to save it in your local keychain.')}</span></div>` : ''}
           <label class="field">
-            <span>${L('服务类型', 'Provider')}</span>
-            <select name="provider" id="ai-provider-sel">
-              <option value="openai" ${provider === 'openai' ? 'selected' : ''}>${L('OpenAI 兼容接口（OpenAI / DeepSeek / SiliconFlow / 中转）', 'OpenAI-Compatible API (OpenAI / DeepSeek / SiliconFlow / Proxy)')}</option>
-              <option value="gemini" ${provider === 'gemini' ? 'selected' : ''}>Google Gemini API</option>
-              <option value="ollama" ${provider === 'ollama' ? 'selected' : ''}>${L('本地 Ollama（免 Key、零费用）', 'Local Ollama (no key, free)')}</option>
-            </select>
+            <span>${L('方案名称', 'Plan Name')}</span>
+            <input name="name" id="aip-name" value="${esc(draft.name)}" maxlength="80" placeholder="${esc(L('例如：DeepSeek 翻译 / Gemini Flash', 'e.g. DeepSeek Translate / Gemini Flash'))}" required />
           </label>
           <div class="form-row-2">
             <label class="field">
-              <span>${L('接口地址（Base URL）', 'Base URL')}</span>
-              <input name="baseUrl" id="ai-base-url" value="${esc(ai.baseUrl || presets[provider].baseUrl)}" required />
+              <span>${L('供应商', 'Provider')}</span>
+              <select name="kind" id="aip-kind">
+                ${Object.entries(AI_SOURCES_UI).map(([id, item]) => `<option value="${esc(id)}" ${draft.kind === id ? 'selected' : ''}>${esc(item.label())}</option>`).join('')}
+              </select>
             </label>
             <label class="field">
-              <span>${L('模型名称', 'Model Name')}</span>
-              <input name="model" id="ai-model-input" value="${esc(ai.model || presets[provider].model)}" placeholder="${esc(L('例如 gpt-4o-mini / deepseek-chat / gemini-2.5-flash', 'e.g. gpt-4o-mini / deepseek-chat / gemini-2.5-flash'))}" required />
+              <span>${L('请求协议', 'Protocol')}</span>
+              <select name="protocol" id="aip-protocol">
+                ${Object.entries(AI_PROTOCOLS_UI).map(([id, labelFn]) => `<option value="${esc(id)}" ${draft.protocol === id ? 'selected' : ''}>${esc(labelFn())}</option>`).join('')}
+              </select>
             </label>
           </div>
           <label class="field">
-            <span>${L(`API Key（${provider === 'ollama' ? 'Ollama 本地无需填写' : (ai.savedApiKey ? '已安全保存至本机钥匙串，留空不改' : '必填')}）`, `API Key (${provider === 'ollama' ? 'not needed for local Ollama' : (ai.savedApiKey ? 'saved in system keychain, leave blank to keep' : 'required')})`)}</span>
-            <input name="apiKey" id="ai-key-input" type="password" placeholder="${esc(provider === 'ollama' ? L('本地 Ollama 可留空', 'Optional for local Ollama') : L('输入 API Key', 'Enter API Key'))}" />
+            <span>${L('服务地址（Base URL，留空使用默认）', 'Base URL (leave blank for default)')}</span>
+            <input name="baseUrl" id="aip-url" type="url" value="${esc(draft.baseUrl)}" placeholder="${esc(aiDefaultUrl(draft.kind, draft.protocol) || 'https://api.example.com/v1')}" />
           </label>
-          <div class="track-sub">${L('请求由本机直发，不经 Worker，用于批量语种打标与歌词翻译，多实例共用。', 'Sent directly from your computer (bypassing Worker limits) for batch language tagging and lyrics translation, shared across instances.')}</div>
-          <div class="form-actions flex-between flex-wrap">
-            <button type="button" id="ai-test-btn" class="btn btn-sm">${L('测试 AI 连通性', 'Test Connection')}</button>
-            <button type="submit" class="btn btn-primary">${L('保存 AI 配置', 'Save AI Settings')}</button>
+          <label class="field">
+            <span id="aip-key-label">${L(`API Key（${isOllama(draft.kind, draft.protocol) ? 'Ollama 本地无需填写' : (plan?.savedApiKey ? '已安全保存至本机钥匙串，留空不改' : '必填')}）`, `API Key (${isOllama(draft.kind, draft.protocol) ? 'not needed for Ollama' : (plan?.savedApiKey ? 'saved in local keychain, leave blank to keep' : 'required')})`)}</span>
+            <input name="apiKey" id="aip-key" type="password" autocomplete="new-password" placeholder="${esc(isOllama(draft.kind, draft.protocol) ? L('本地 Ollama 可留空', 'Optional for Ollama') : L('输入 API Key', 'Enter API Key'))}" />
+          </label>
+          <div class="field">
+            <div class="flex-between" style="display:flex;align-items:center;gap:8px">
+              <span>${L('模型 ID', 'Model ID')}</span>
+              <button type="button" id="aip-fetch-models" class="btn btn-sm">${L('获取模型', 'Fetch Models')}</button>
+            </div>
+            <div class="form-row-2" style="grid-template-columns:1fr;gap:6px">
+              <input name="model" id="aip-model" value="${esc(draft.model)}" maxlength="160" placeholder="${esc(L('点击「获取模型」选择，或手动填写模型 ID', 'Click Fetch Models to choose, or type a model ID'))}" required />
+              <select id="aip-model-picker" class="hidden" aria-label="${esc(L('选择已获取的模型', 'Select fetched model'))}"></select>
+            </div>
+            <div id="aip-model-msg" class="track-sub hidden"></div>
           </div>
-          <div id="ai-test-box" class="hidden"></div>
+          <div id="aip-test-box" class="hidden"></div>
+          <div class="form-actions flex-between flex-wrap">
+            <div class="row-actions gap-xs">
+              ${isEdit ? `<button type="button" id="aip-del-btn" class="btn btn-danger btn-sm">${L('删除', 'Delete')}</button>` : ''}
+              <button type="button" id="aip-test-btn" class="btn btn-sm">${L('测试连通性', 'Test Connection')}</button>
+            </div>
+            <div class="row-actions gap-xs">
+              <button type="button" id="aip-cancel-btn" class="btn">${L('取消', 'Cancel')}</button>
+              <button type="submit" class="btn btn-primary">${L('保存方案', 'Save Plan')}</button>
+            </div>
+          </div>
         </form>
-      </section>
-    `;
+      `,
+    );
 
-    const provSel = document.getElementById('ai-provider-sel');
-    const urlInput = document.getElementById('ai-base-url');
-    const modelInput = document.getElementById('ai-model-input');
-    provSel?.addEventListener('change', () => {
-      const p = presets[provSel.value];
-      if (p) {
-        if (urlInput) urlInput.value = p.baseUrl;
-        if (modelInput) modelInput.value = p.model;
+    const kindSel = document.getElementById('aip-kind');
+    const protoSel = document.getElementById('aip-protocol');
+    const urlInput = document.getElementById('aip-url');
+    const keyInput = document.getElementById('aip-key');
+    const keyLabel = document.getElementById('aip-key-label');
+    const modelInput = document.getElementById('aip-model');
+    const modelPicker = document.getElementById('aip-model-picker');
+    const modelMsg = document.getElementById('aip-model-msg');
+    const testBox = document.getElementById('aip-test-box');
+
+    const syncHints = () => {
+      const k = kindSel.value;
+      const p = protoSel.value;
+      const defUrl = aiDefaultUrl(k, p);
+      if (urlInput) {
+        urlInput.placeholder = defUrl || 'https://api.example.com/v1';
+        urlInput.required = !defUrl;
+      }
+      const ollamaMode = isOllama(k, p);
+      const destChanged = isEdit && (
+        plan.kind !== k
+        || plan.protocol !== p
+        || (plan.baseUrl || aiDefaultUrl(plan.kind, plan.protocol)) !== (urlInput.value.trim() || defUrl)
+      );
+      if (keyLabel) {
+        keyLabel.textContent = ollamaMode
+          ? L('API Key（Ollama 本地无需填写）', 'API Key (not needed for local Ollama)')
+          : (plan?.savedApiKey && !destChanged
+            ? L('API Key（已安全保存至本机钥匙串，留空不改）', 'API Key (saved in local keychain, leave blank to keep)')
+            : L('API Key（必填）', 'API Key (required)'));
+      }
+      if (keyInput) {
+        keyInput.placeholder = ollamaMode ? L('本地 Ollama 可留空', 'Optional for Ollama') : L('输入 API Key', 'Enter API Key');
+      }
+    };
+
+    kindSel?.addEventListener('change', () => {
+      const defProto = AI_SOURCES_UI[kindSel.value]?.protocol || 'chat_completions';
+      if (protoSel) protoSel.value = defProto;
+      if (urlInput) urlInput.value = '';
+      modelPicker?.classList.add('hidden');
+      modelMsg?.classList.add('hidden');
+      syncHints();
+    });
+    protoSel?.addEventListener('change', () => {
+      if (urlInput) urlInput.value = '';
+      modelPicker?.classList.add('hidden');
+      modelMsg?.classList.add('hidden');
+      syncHints();
+    });
+    urlInput?.addEventListener('input', syncHints);
+    syncHints();
+
+    document.getElementById('aip-fetch-models')?.addEventListener('click', async (e) => {
+      const btn = e.currentTarget;
+      btn.disabled = true;
+      btn.textContent = L('获取中…', 'Fetching…');
+      modelMsg?.classList.add('hidden');
+      try {
+        const res = await api('/api/ai/models', {
+          method: 'POST',
+          body: {
+            planId: isEdit ? plan.id : undefined,
+            kind: kindSel.value,
+            protocol: protoSel.value,
+            baseUrl: urlInput.value.trim(),
+            apiKey: keyInput.value.trim() || undefined,
+          },
+        });
+        const models = res.models || [];
+        if (models.length && modelPicker) {
+          modelPicker.innerHTML = [
+            `<option value="">${L(`选择模型（共 ${models.length} 个）`, `Select a model (${models.length} found)`)}</option>`,
+            ...models.map((m) => `<option value="${esc(m)}" ${m === modelInput.value.trim() ? 'selected' : ''}>${esc(m)}</option>`),
+          ].join('');
+          modelPicker.classList.remove('hidden');
+          if (res.hasMore && modelMsg) {
+            modelMsg.textContent = L('仅展示前 500 个模型，也可以在上方手动填写模型 ID。', 'Showing first 500 models; you can also type any model ID above.');
+            modelMsg.classList.remove('hidden');
+          }
+          toast(L(`已获取 ${models.length} 个可用模型。`, `Fetched ${models.length} models.`));
+        } else if (modelMsg) {
+          modelMsg.textContent = L('未返回模型列表，请在上方手动填写模型 ID。', 'No models returned; please enter a model ID manually.');
+          modelMsg.classList.remove('hidden');
+        }
+      } catch (err) {
+        if (modelMsg) {
+          modelMsg.textContent = err.message;
+          modelMsg.classList.remove('hidden');
+        }
+        toast(err.message, 'error');
+      } finally {
+        btn.disabled = false;
+        btn.textContent = L('获取模型', 'Fetch Models');
       }
     });
 
-    document.getElementById('ai-test-btn')?.addEventListener('click', async (e) => {
+    modelPicker?.addEventListener('change', () => {
+      if (modelPicker.value && modelInput) modelInput.value = modelPicker.value;
+    });
+
+    document.getElementById('aip-test-btn')?.addEventListener('click', async (e) => {
       const btn = e.currentTarget;
-      const box = document.getElementById('ai-test-box');
-      const fd = new FormData(document.getElementById('ai-config-form'));
       btn.disabled = true;
       btn.textContent = L('测试中…', 'Testing…');
       try {
         const res = await api('/api/ai/test', {
           method: 'POST',
           body: {
-            provider: fd.get('provider'),
-            baseUrl: fd.get('baseUrl'),
-            model: fd.get('model'),
-            apiKey: String(fd.get('apiKey') || '').trim() || undefined,
+            planId: isEdit ? plan.id : undefined,
+            kind: kindSel.value,
+            protocol: protoSel.value,
+            baseUrl: urlInput.value.trim(),
+            model: modelInput.value.trim(),
+            apiKey: keyInput.value.trim() || undefined,
           },
         });
-        if (box) {
-          box.classList.remove('hidden');
-          box.innerHTML = `<div class="readonly-box" style="color:var(--success)">${L('✅ 连通性正常，模型回复：', '✅ Connection OK. Model reply: ')}<code>${esc(res.reply)}</code></div>`;
+        if (testBox) {
+          testBox.classList.remove('hidden');
+          testBox.innerHTML = `<div class="readonly-box" style="color:var(--success)">${L('✅ 连通性正常，模型回复：', '✅ Connection OK. Reply: ')}<code>${esc(res.reply)}</code></div>`;
         }
-        toast(L('本机 AI 连通性测试通过！', 'Local AI connection test passed!'));
+        toast(L('AI 连通性测试通过！', 'AI connection test passed!'));
       } catch (err) {
-        if (box) {
-          box.classList.remove('hidden');
-          box.innerHTML = `<div class="readonly-box" style="color:var(--danger)">❌ ${esc(err.message)}</div>`;
+        if (testBox) {
+          testBox.classList.remove('hidden');
+          testBox.innerHTML = `<div class="readonly-box" style="color:var(--danger)">❌ ${esc(err.message)}</div>`;
         }
         toast(err.message, 'error');
       } finally {
         btn.disabled = false;
-        btn.textContent = L('测试 AI 连通性', 'Test Connection');
+        btn.textContent = L('测试连通性', 'Test Connection');
       }
     });
 
-    document.getElementById('ai-config-form')?.addEventListener('submit', async (e) => {
-      e.preventDefault();
-      const fd = new FormData(e.currentTarget);
+    document.getElementById('aip-del-btn')?.addEventListener('click', async () => {
+      if (!await confirmDialog({
+        title: L('删除 AI 方案', 'Delete AI Plan'),
+        message: L(`确定删除「${plan.name}」及其本机保存的 API Key？`, `Delete "${plan.name}" and its saved local API Key?`),
+        danger: true,
+      })) return;
       try {
-        await api('/api/ai/config', {
-          method: 'POST',
-          body: {
-            provider: fd.get('provider'),
-            baseUrl: fd.get('baseUrl'),
-            model: fd.get('model'),
-            apiKey: String(fd.get('apiKey') || '').trim() || undefined,
-          },
-        });
-        toast(L('本机 AI 服务配置已保存。', 'Local AI settings saved.'));
+        await api(`/api/ai/plans/${encodeURIComponent(plan.id)}`, { method: 'DELETE' });
+        toast(L('已删除 AI 方案。', 'AI plan deleted.'));
+        app.closeDialog();
         await app.refreshState();
         renderSettings('ai');
       } catch (err) { toast(err.message, 'error'); }
     });
+
+    document.getElementById('aip-cancel-btn')?.addEventListener('click', app.closeDialog);
+    document.getElementById('ai-plan-form')?.addEventListener('submit', async (e) => {
+      e.preventDefault();
+      const fd = new FormData(e.currentTarget);
+      const kind = String(fd.get('kind') || 'deepseek');
+      const protocol = String(fd.get('protocol') || 'chat_completions');
+      const baseUrl = String(fd.get('baseUrl') || '').trim();
+      const apiKey = String(fd.get('apiKey') || '').trim();
+      const destChanged = isEdit && (
+        plan.kind !== kind
+        || plan.protocol !== protocol
+        || (plan.baseUrl || aiDefaultUrl(plan.kind, plan.protocol)) !== (baseUrl || aiDefaultUrl(kind, protocol))
+      );
+      if (!isOllama(kind, protocol) && !apiKey && (!plan?.savedApiKey || destChanged)) {
+        return toast(L('请填写 API Key。', 'Please enter an API Key.'), 'error');
+      }
+      try {
+        await api('/api/ai/plans', {
+          method: 'POST',
+          body: {
+            id: isEdit ? plan.id : undefined,
+            name: String(fd.get('name') || '').trim(),
+            kind,
+            protocol,
+            baseUrl,
+            model: String(fd.get('model') || '').trim(),
+            apiKey: apiKey || undefined,
+            setActive: !isEdit ? true : undefined,
+          },
+        });
+        toast(L('本机 AI 方案已保存。', 'Local AI plan saved.'));
+        app.closeDialog();
+        await app.refreshState();
+        renderSettings('ai');
+      } catch (err) { toast(err.message, 'error'); }
+    });
+  }
+
+  async function openImportWorkerAiDialog() {
+    app.openDialog(L('从当前站点导入 AI 方案', 'Import AI Plans from Current Worker'), `<div class="empty-state">${L('正在读取当前站点的 AI 配置…', 'Loading Worker AI plans…')}</div>`);
+    try {
+      const res = await api('/api/ai/worker-plans');
+      const plans = res.plans || [];
+      if (!plans.length) {
+        app.openDialog(L('从当前站点导入 AI 方案', 'Import AI Plans from Current Worker'), `
+          <div class="empty-state">${L('当前 FlareTune 站点尚未配置任何 AI 方案。', 'No AI plans configured on the connected FlareTune instance yet.')}</div>
+          <div class="form-actions"><button type="button" id="wimp-close" class="btn">${L('关闭', 'Close')}</button></div>
+        `);
+        document.getElementById('wimp-close')?.addEventListener('click', app.closeDialog);
+        return;
+      }
+      app.openDialog(L('从当前站点导入 AI 方案', 'Import AI Plans from Current Worker'), `
+        <div class="form-stack">
+          <div class="track-sub">${L('选择一个站点中已配好的方案，自动带入供应商、协议、地址与模型；API Key 不会从站点明文导出，导入后填写一次即可保存在本机钥匙串中直连使用（不占 Worker 额度、无超时限制）。', 'Pick an existing Worker AI plan to copy its provider, protocol, base URL, and model. API keys are never exported from Workers—enter the key once to run directly from your computer with zero Worker quota cost.')}</div>
+          ${plans.map((p, idx) => `
+            <div class="sub-item-card">
+              <div class="section-card-head" style="margin-bottom:4px">
+                <div>
+                  <strong>${esc(p.name || p.model || 'AI')}</strong>
+                  <div class="track-sub">${esc(AI_SOURCES_UI[p.kind]?.label?.() || p.kind || 'Custom')} · ${esc(AI_PROTOCOLS_UI[p.protocol]?.() || p.protocol || '')} · <code>${esc(p.model || L('未选模型', 'No model'))}</code></div>
+                </div>
+                <button type="button" class="btn btn-primary btn-sm wimp-pick-btn" data-idx="${idx}">${L('导入此方案', 'Import')}</button>
+              </div>
+            </div>
+          `).join('')}
+          <div class="form-actions"><button type="button" id="wimp-close" class="btn">${L('关闭', 'Close')}</button></div>
+        </div>
+      `);
+      document.getElementById('wimp-close')?.addEventListener('click', app.closeDialog);
+      document.querySelectorAll('.wimp-pick-btn').forEach((btn) => btn.addEventListener('click', () => {
+        const picked = plans[Number(btn.dataset.idx)];
+        if (!picked) return;
+        openAiPlanDialog(null, {
+          name: picked.name || picked.model || '',
+          kind: Object.hasOwn(AI_SOURCES_UI, picked.kind) ? picked.kind : 'custom',
+          protocol: Object.hasOwn(AI_PROTOCOLS_UI, picked.protocol) ? picked.protocol : 'chat_completions',
+          baseUrl: picked.baseUrl || '',
+          model: picked.model || '',
+        });
+      }));
+    } catch (err) {
+      app.openDialog(L('从当前站点导入 AI 方案', 'Import AI Plans from Current Worker'), `
+        <div class="form-error">${esc(err.message)}</div>
+        <div class="form-actions"><button type="button" id="wimp-close" class="btn">${L('关闭', 'Close')}</button></div>
+      `);
+      document.getElementById('wimp-close')?.addEventListener('click', app.closeDialog);
+    }
+  }
+
+  function renderAiTab(panel, ai) {
+    const state = app.getState();
+    const plans = Array.isArray(ai.plans) ? ai.plans : [];
+    const activeId = ai.activePlanId || null;
+    const activeReady = Boolean(ai.model && (ai.protocol === 'ollama' || ai.kind === 'ollama' || ai.savedApiKey));
+
+    panel.innerHTML = `
+      <div class="settings-page-head">
+        <h1>${L('本机 AI 服务', 'Local AI Service')}</h1>
+        <div class="row-actions gap-xs">
+          <span class="source-pill ${activeReady ? 'ok' : ''}">${activeReady ? L('已就绪', 'Ready') : L('未配置', 'Not configured')}</span>
+          ${state.loggedIn ? `<button type="button" id="ai-import-worker-btn" class="btn btn-sm">${L('从站点导入', 'Import from Site')}</button>` : ''}
+          <button type="button" id="ai-add-plan-btn" class="icon-btn icon-btn-outline" title="${esc(L('添加 AI 方案', 'Add AI Plan'))}" aria-label="${esc(L('添加 AI 方案', 'Add AI Plan'))}">${ICONS.plus}</button>
+        </div>
+      </div>
+
+      <section class="settings-group">
+        <div class="settings-group-head">
+          <h2>${L('AI 模型方案', 'AI Model Plans')}</h2>
+          <span class="track-sub">${L('与站点配置同构，支持获取模型列表与多协议；请求由本机直发，不占 Worker 额度且无 30 秒超时。', 'Same multi-protocol & model-fetching workflow as FlareTune Web, running locally with zero Worker quota or timeout limits.')}</span>
+        </div>
+        ${plans.length ? plans.map((p) => {
+          const isActive = p.id === activeId;
+          const isLocal = p.kind === 'ollama' || p.protocol === 'ollama';
+          const ready = Boolean(p.model && (isLocal || p.savedApiKey));
+          const kindLabel = AI_SOURCES_UI[p.kind]?.label?.() || p.kind;
+          const protoLabel = AI_PROTOCOLS_UI[p.protocol]?.() || p.protocol;
+          return `
+            <div class="sub-item-card">
+              <div class="section-card-head" style="margin-bottom:4px">
+                <div style="min-width:0">
+                  <strong>${esc(p.name)}</strong>
+                  ${isActive ? `<span class="source-pill ok" style="margin-left:6px">${L('当前使用', 'Active')}</span>` : ''}
+                  ${!ready ? `<span class="source-pill warn" style="margin-left:6px">${L('需补全密钥', 'Key needed')}</span>` : ''}
+                </div>
+                <div class="row-actions gap-xs">
+                  ${!isActive ? `<button type="button" class="btn btn-sm ai-use-plan-btn" data-id="${esc(p.id)}">${L('设为当前', 'Use')}</button>` : ''}
+                  <button type="button" class="icon-btn icon-btn-row ai-edit-plan-btn" data-id="${esc(p.id)}" title="${esc(L('配置方案', 'Configure Plan'))}" aria-label="${esc(L(`配置 · ${p.name}`, `Configure · ${p.name}`))}">${ICONS.pencil}</button>
+                </div>
+              </div>
+              <div class="track-sub">
+                ${esc(kindLabel)} · ${esc(protoLabel)} · <code>${esc(p.model || L('未设模型', 'No model'))}</code>
+              </div>
+            </div>`;
+        }).join('') : `
+          <div class="empty-state" style="padding:24px 16px">
+            <div>${L('尚未配置本机 AI 方案。', 'No local AI plans configured yet.')}</div>
+            <div class="row-actions" style="justify-content:center;margin-top:12px">
+              ${state.loggedIn ? `<button type="button" id="ai-empty-import-btn" class="btn btn-sm">${L('从当前站点导入方案', 'Import from Current Site')}</button>` : ''}
+              <button type="button" id="ai-empty-add-btn" class="btn btn-primary btn-sm">${L('添加 AI 方案', 'Add AI Plan')}</button>
+            </div>
+          </div>
+        `}
+      </section>
+
+      <section class="settings-group">
+        <div class="settings-group-head">
+          <h2>${L('歌词翻译深度思考', 'Lyrics Translation Deep Thinking')}</h2>
+        </div>
+        <div class="settings-row">
+          <div class="settings-row-meta">
+            <div class="settings-row-title">${L('启用深度思考（Thinking / Reasoning）', 'Enable Deep Thinking (Thinking / Reasoning)')}</div>
+            <div class="track-sub">${L('仅对整首歌词翻译生效，提升意境与上下文连贯性；批量判语种始终关闭思考以保持高速。', 'Applies to full-song lyrics translation only for higher quality; language detection always keeps thinking off for speed.')}</div>
+          </div>
+          <div class="row-actions gap-xs">
+            <input type="checkbox" id="ai-thinking-chk" ${ai.translationThinking ? 'checked' : ''} aria-label="${esc(L('歌词翻译启用深度思考', 'Enable deep thinking for lyrics translation'))}" />
+            <select id="ai-thinking-effort" class="btn btn-sm" ${ai.translationThinking ? '' : 'disabled'} aria-label="${esc(L('思考强度', 'Thinking effort'))}">
+              <option value="low" ${ai.translationThinkingEffort === 'low' ? 'selected' : ''}>${L('低（更快）', 'Low (faster)')}</option>
+              <option value="medium" ${!ai.translationThinkingEffort || ai.translationThinkingEffort === 'medium' ? 'selected' : ''}>${L('中（推荐）', 'Medium (recommended)')}</option>
+              <option value="high" ${ai.translationThinkingEffort === 'high' ? 'selected' : ''}>${L('高（更讲究意境）', 'High (higher quality)')}</option>
+            </select>
+          </div>
+        </div>
+      </section>
+    `;
+
+    document.getElementById('ai-add-plan-btn')?.addEventListener('click', () => openAiPlanDialog(null));
+    document.getElementById('ai-empty-add-btn')?.addEventListener('click', () => openAiPlanDialog(null));
+    document.getElementById('ai-import-worker-btn')?.addEventListener('click', openImportWorkerAiDialog);
+    document.getElementById('ai-empty-import-btn')?.addEventListener('click', openImportWorkerAiDialog);
+
+    panel.querySelectorAll('.ai-edit-plan-btn').forEach((btn) => btn.addEventListener('click', () => {
+      const target = plans.find((p) => p.id === btn.dataset.id);
+      if (target) openAiPlanDialog(target);
+    }));
+    panel.querySelectorAll('.ai-use-plan-btn').forEach((btn) => btn.addEventListener('click', async () => {
+      try {
+        await api('/api/ai/config', { method: 'POST', body: { activePlanId: btn.dataset.id } });
+        toast(L('已切换当前使用的本机 AI 方案。', 'Active local AI plan switched.'));
+        await app.refreshState();
+        renderSettings('ai');
+      } catch (err) { toast(err.message, 'error'); }
+    }));
+
+    const thinkChk = document.getElementById('ai-thinking-chk');
+    const thinkSel = document.getElementById('ai-thinking-effort');
+    const saveThinking = async () => {
+      if (thinkSel) thinkSel.disabled = !thinkChk?.checked;
+      try {
+        await api('/api/ai/config', {
+          method: 'POST',
+          body: {
+            translationThinking: Boolean(thinkChk?.checked),
+            translationThinkingEffort: thinkSel?.value || 'medium',
+          },
+        });
+        await app.refreshState();
+      } catch (err) { toast(err.message, 'error'); }
+    };
+    thinkChk?.addEventListener('change', saveThinking);
+    thinkSel?.addEventListener('change', saveThinking);
   }
 
   function renderInstancesTab(panel, instances, cfProfiles, activeInst) {
@@ -849,7 +1179,18 @@ export function createSettingsController(app) {
   }
 
   function tasksSignature(list) {
-    return `${getLang()}|` + list.map((t) => `${t.id}:${t.status}:${t.done}/${t.total}:${t.logs?.length || 0}:${t.error || ''}`).join('|');
+    return `${getLang()}|` + list.map((t) => `${t.id}:${t.status}:${t.done}/${t.total}:${t.succeeded || 0}/${t.failed || 0}/${t.skipped || 0}:${t.currentItem || ''}:${t.logs?.length || 0}:${t.error || ''}`).join('|');
+  }
+
+  function formatTaskDuration(createdAt, finishedAt) {
+    const start = Date.parse(createdAt);
+    if (!Number.isFinite(start)) return '';
+    const end = finishedAt ? Date.parse(finishedAt) : Date.now();
+    const sec = Math.max(0, Math.round((end - start) / 1000));
+    if (sec < 60) return `${sec}s`;
+    const m = Math.floor(sec / 60);
+    const s = sec % 60;
+    return `${m}m ${s}s`;
   }
 
   function renderTasksList(list, { force = false } = {}) {
@@ -858,37 +1199,61 @@ export function createSettingsController(app) {
     if (!force && sig === lastTasksSig && document.getElementById('tasks-list-wrap')) return;
     lastTasksSig = sig;
 
-    // Preserve scroll positions of existing log boxes so polling never interrupts reading
     const scrollState = new Map();
     document.querySelectorAll('.log-box[data-task-log]').forEach((el) => {
       const atBottom = el.scrollHeight - el.scrollTop - el.clientHeight < 20;
       scrollState.set(el.dataset.taskLog, { scrollTop: el.scrollTop, atBottom });
     });
+    const openDetails = new Set();
+    document.querySelectorAll('details[data-task-details][open]').forEach((el) => {
+      openDetails.add(el.dataset.taskDetails);
+    });
+    const finishedCount = list.filter((t) => t.status !== 'running').length;
 
     main.innerHTML = `
       <div class="page-header">
         <h1>${L('后台任务队列', 'Background Task Queue')}</h1>
-        <button type="button" id="tasks-refresh-btn" class="btn btn-sm">${L('刷新', 'Refresh')}</button>
+        <div class="row-actions gap-xs">
+          ${finishedCount ? `<button type="button" id="tasks-clear-finished-btn" class="btn btn-sm">${L(`清除已完成（${finishedCount}）`, `Clear Finished (${finishedCount})`)}</button>` : ''}
+          <button type="button" id="tasks-refresh-btn" class="icon-btn icon-btn-outline" title="${esc(L('刷新任务列表', 'Refresh Tasks'))}" aria-label="${esc(L('刷新', 'Refresh'))}">${ICONS.refresh}</button>
+        </div>
       </div>
       <div id="tasks-list-wrap">
-        ${list.length ? list.map((t) => {
+        ${list.length ? list.map((t, idx) => {
           const st = taskStatusMeta(t.status);
           const pct = t.total > 0 ? Math.min(100, Math.round(((t.done || 0) / t.total) * 100)) : 0;
+          const dur = formatTaskDuration(t.createdAt, t.finishedAt);
+          const logsText = (t.logs || []).map((l) => l.message).join('\n');
+          const defaultOpen = t.status === 'running' || idx === 0 || openDetails.has(t.id);
           return `
             <div class="section-card">
               <div class="section-card-head">
-                <div>
+                <div style="min-width:0;flex:1">
                   <strong>${esc(t.title)}</strong>
-                  <div class="track-sub">${L('开始于 ', 'Started ')}${esc(formatDateTime(t.createdAt))}${t.finishedAt ? `${L(' · 结束于 ', ' · Finished ')}${esc(formatDateTime(t.finishedAt))}` : ''}</div>
+                  <div class="track-sub">
+                    ${L('开始于 ', 'Started ')}${esc(formatDateTime(t.createdAt))}${t.finishedAt ? `${L(' · 结束于 ', ' · Finished ')}${esc(formatDateTime(t.finishedAt))}` : ''}${dur ? ` · ${L('耗时 ', 'Duration ')}${esc(dur)}` : ''}
+                  </div>
+                  ${t.status === 'running' && t.currentItem ? `<div class="track-sub" style="color:var(--accent-strong);margin-top:2px">${L('正在处理：', 'Processing: ')}${esc(t.currentItem)}</div>` : ''}
                 </div>
-                <div class="row-actions">
+                <div class="row-actions gap-xs flex-wrap">
                   <span class="source-pill ${st.cls}">${esc(st.label)} · ${t.done || 0}/${t.total || '?'}</span>
-                  ${t.status === 'running' ? `<button type="button" class="btn btn-danger btn-sm cancel-task-btn" data-id="${esc(t.id)}">${L('取消', 'Cancel')}</button>` : ''}
+                  ${t.succeeded ? `<span class="source-pill ok">${L(`成功 ${t.succeeded}`, `OK ${t.succeeded}`)}</span>` : ''}
+                  ${t.skipped ? `<span class="source-pill">${L(`跳过 ${t.skipped}`, `Skip ${t.skipped}`)}</span>` : ''}
+                  ${t.failed ? `<span class="source-pill warn">${L(`失败 ${t.failed}`, `Fail ${t.failed}`)}</span>` : ''}
+                  ${logsText ? `<button type="button" class="btn btn-sm copy-task-log-btn" data-id="${esc(t.id)}">${L('复制日志', 'Copy Log')}</button>` : ''}
+                  ${t.status === 'running'
+                    ? `<button type="button" class="btn btn-danger btn-sm cancel-task-btn" data-id="${esc(t.id)}">${L('取消', 'Cancel')}</button>`
+                    : `<button type="button" class="btn btn-sm remove-task-btn" data-id="${esc(t.id)}" title="${esc(L('移除记录', 'Remove'))}">${L('移除', 'Remove')}</button>`}
                 </div>
               </div>
               ${t.status === 'running' ? `<div class="task-dock-track" style="margin-bottom:10px;height:5px"><div class="task-dock-fill" style="width:${pct || 25}%"></div></div>` : ''}
               ${t.error ? `<div class="form-error" style="margin-bottom:8px">${esc(t.error)}</div>` : ''}
-              ${t.logs?.length ? `<div class="log-box" data-task-log="${esc(t.id)}">${esc(t.logs.map((l) => l.message).join('\n'))}</div>` : `<div class="track-sub">${L('暂无日志输出。', 'No log output yet.')}</div>`}
+              ${t.logs?.length ? `
+                <details data-task-details="${esc(t.id)}" ${defaultOpen ? 'open' : ''}>
+                  <summary class="track-sub" style="cursor:pointer;user-select:none;margin-bottom:6px">${L(`执行日志（${t.logs.length} 条）`, `Execution Logs (${t.logs.length})`)}</summary>
+                  <div class="log-box" data-task-log="${esc(t.id)}">${esc(logsText)}</div>
+                </details>
+              ` : `<div class="track-sub">${L('暂无日志输出。', 'No log output yet.')}</div>`}
             </div>`;
         }).join('') : `<div class="empty-state">${L('当前实例暂无后台任务记录。', 'No background tasks for this instance yet.')}</div>`}
       </div>
@@ -899,7 +1264,32 @@ export function createSettingsController(app) {
       if (prev) el.scrollTop = prev.atBottom ? el.scrollHeight : prev.scrollTop;
     });
 
-    document.getElementById('tasks-refresh-btn')?.addEventListener('click', () => showTasksView());
+    document.getElementById('tasks-refresh-btn')?.addEventListener('click', (e) => withSpin(e.currentTarget, () => showTasksView()));
+    document.getElementById('tasks-clear-finished-btn')?.addEventListener('click', async () => {
+      try {
+        await api('/api/tasks', { method: 'DELETE' });
+        toast(L('已清除全部已结束任务记录。', 'Cleared all finished tasks.'));
+        await showTasksView();
+        app.refreshTasks();
+      } catch (err) { toast(err.message, 'error'); }
+    });
+    main.querySelectorAll('.copy-task-log-btn').forEach((btn) => btn.addEventListener('click', async () => {
+      const task = list.find((x) => x.id === btn.dataset.id);
+      if (!task?.logs?.length) return;
+      try {
+        await navigator.clipboard.writeText(task.logs.map((l) => l.message).join('\n'));
+        toast(L('任务日志已复制到剪贴板。', 'Task logs copied to clipboard.'));
+      } catch {
+        toast(L('复制失败。', 'Copy failed.'), 'error');
+      }
+    }));
+    main.querySelectorAll('.remove-task-btn').forEach((btn) => btn.addEventListener('click', async () => {
+      try {
+        await api(`/api/tasks/${btn.dataset.id}`, { method: 'DELETE' });
+        await showTasksView();
+        app.refreshTasks();
+      } catch (err) { toast(err.message, 'error'); }
+    }));
     main.querySelectorAll('.cancel-task-btn').forEach((btn) => btn.addEventListener('click', async () => {
       await api(`/api/tasks/${btn.dataset.id}/cancel`, { method: 'POST' });
       toast(L('已请求取消任务。', 'Task cancellation requested.'));

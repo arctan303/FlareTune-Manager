@@ -422,11 +422,12 @@ function parseHashRoute() {
   const raw = (location.hash || '').replace(/^#\/?/u, '').trim();
   if (!raw) return { view: 'catalog', sub: '' };
   const [view, sub = ''] = raw.split('/');
-  const valid = new Set(['catalog', 'ingest', 'db', 'worker', 'audit', 'tasks', 'settings']);
+  if (view === 'catalog' && sub === 'lyrics') return { view: 'enrich', sub: '' };
+  const valid = new Set(['catalog', 'ingest', 'enrich', 'db', 'worker', 'audit', 'tasks', 'settings']);
   if (valid.has(view)) return { view, sub };
   if (view === 'backups' || view === 'db-upgrade') return { view: 'db', sub: '' };
   if (view === 'health') return { view: 'audit', sub: '' };
-  if (view === 'loudness') return { view: 'catalog', sub: 'loudness' };
+  if (view === 'loudness') return { view: 'enrich', sub: '' };
   return { view: 'catalog', sub: '' };
 }
 
@@ -438,13 +439,16 @@ async function navigate(view, sub = '') {
   closePopover();
   syncSidebarActive(view, sub);
   appContext.setHash(sub ? `${view}/${sub}` : view);
-  const useTableViewport = Boolean(appState.loggedIn && (view === 'catalog' || view === 'ingest'));
+  const useTableViewport = Boolean(appState.loggedIn && (view === 'catalog' || view === 'ingest' || view === 'enrich'));
   document.getElementById('main-content')?.classList.toggle('is-table-viewport', useTableViewport);
   triggerViewEnter();
-  if (!appState.loggedIn && appState.opsConnected && (view === 'catalog' || view === 'ingest')) {
+  if (!appState.loggedIn && appState.opsConnected && (view === 'catalog' || view === 'ingest' || view === 'enrich')) {
     const main = document.getElementById('main-content');
+    const opsTitle = view === 'ingest'
+      ? L('批量入库', 'Batch Ingest')
+      : (view === 'enrich' ? L('曲库补齐', 'Catalog Enrich') : L('曲库管理', 'Catalog'));
     main.innerHTML = `
-      <div class="page-header"><h1>${view === 'ingest' ? L('批量入库', 'Batch Ingest') : L('曲库管理', 'Catalog')}</h1></div>
+      <div class="page-header"><h1>${opsTitle}</h1></div>
       <div class="section-card">
         <div class="section-card-head">
           <h2>${L('当前为运维直连模式（未登录管理员）', 'Ops Mode Active (Admin Not Signed In)')}</h2>
@@ -471,6 +475,7 @@ async function navigate(view, sub = '') {
   try {
     if (view === 'catalog') await catalogCtrl.showCatalog(sub);
     else if (view === 'ingest') catalogCtrl.showIngest();
+    else if (view === 'enrich') await catalogCtrl.showEnrich();
     else if (view === 'db') await opsCtrl.showDbMaintenance();
     else if (view === 'worker') await opsCtrl.showWorkerUpgrade();
     else if (view === 'audit') await opsCtrl.showAuditAndHealth();
@@ -488,7 +493,7 @@ document.querySelectorAll('#sidebar-nav-settings [data-settings-tab]').forEach((
   btn.addEventListener('click', () => openSettings(btn.dataset.settingsTab));
 });
 document.getElementById('settings-back-btn')?.addEventListener('click', () => {
-  const fallback = (!appState.loggedIn && (lastNonSettingsView === 'catalog' || lastNonSettingsView === 'ingest'))
+  const fallback = (!appState.loggedIn && ['catalog', 'ingest', 'enrich'].includes(lastNonSettingsView))
     ? 'worker'
     : (lastNonSettingsView || 'catalog');
   navigate(fallback);
@@ -571,9 +576,10 @@ async function refreshTasks() {
           opsCtrl.showDbMaintenance({ silent: true }).catch(() => {});
         } else if (currentView === 'worker' && ['site-upgrade', 'migrate-artist-photos'].includes(task.kind)) {
           opsCtrl.showWorkerUpgrade({ forceReload: true }).catch(() => {});
-        } else if (currentView === 'catalog' && ['loudness-backfill', 'loudness', 'reconcile', 'ingest', 'lyrics-scrape'].includes(task.kind)) {
-          catalogCtrl.refreshActiveView().catch(() => {});
-        } else if (currentView === 'audit' && task.kind === 'recover-covers') {
+        } else if ((currentView === 'catalog' || currentView === 'enrich') && ['loudness-backfill', 'loudness', 'reconcile', 'ingest', 'lyrics-scrape', 'catalog-enrich', 'batch-delete', 'batch-update'].includes(task.kind)) {
+          if (currentView === 'enrich') catalogCtrl.refreshEnrichView().catch(() => {});
+          else catalogCtrl.refreshActiveView().catch(() => {});
+        } else if (currentView === 'audit' && ['recover-covers', 'r2-clean-orphans'].includes(task.kind)) {
           opsCtrl.onRecoverCompleted();
         }
       } else if (task.status === 'failed') {
@@ -770,7 +776,7 @@ function installMethodLabel(method) {
 function syncVersionBadge() {
   const badge = document.getElementById('version-badge');
   if (!badge) return;
-  const ver = appState.version || '1.1.1';
+  const ver = appState.version || '1.1.2';
   const info = appState.updateInfo;
   badge.textContent = info?.updateAvailable && info.latestVersion ? `${ver} → ${info.latestVersion}` : ver;
   badge.classList.toggle('has-update', Boolean(info?.updateAvailable));
@@ -792,7 +798,7 @@ async function checkSelfUpdate({ force = false } = {}) {
 
 function openUpdateDialog() {
   const renderBody = (info) => {
-    const current = info?.currentVersion || appState.version || '1.1.1';
+    const current = info?.currentVersion || appState.version || '1.1.2';
     const latest = info?.latestVersion || '';
     const hasUpdate = Boolean(info?.updateAvailable && latest);
     const method = info?.installMethod || 'archive';
@@ -886,7 +892,7 @@ refreshState().then(async () => {
   checkSelfUpdate();
   if (appState.loggedIn || appState.opsConnected) {
     const route = parseHashRoute();
-    const targetView = (!appState.loggedIn && (route.view === 'catalog' || route.view === 'ingest')) ? 'worker' : route.view;
+    const targetView = (!appState.loggedIn && ['catalog', 'ingest', 'enrich'].includes(route.view)) ? 'worker' : route.view;
     navigate(targetView, route.sub);
   } else {
     await tryAutoConnect();

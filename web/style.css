@@ -135,9 +135,32 @@ code { font-family: var(--font-mono); font-size: 12px; }
   cursor: pointer;
   color: var(--muted);
   flex: 0 0 32px;
-  transition: background var(--dur-fast), color var(--dur-fast);
+  transition: background var(--dur-fast), color var(--dur-fast), border-color var(--dur-fast);
 }
 .icon-btn:hover { background: var(--soft-line); color: var(--ink); }
+.icon-btn-outline {
+  border: 1px solid var(--line);
+  background: var(--surface-raised);
+  color: var(--ink-soft);
+}
+.icon-btn-outline:hover {
+  border-color: var(--accent);
+  background: color-mix(in srgb, var(--accent) 8%, var(--surface-raised));
+  color: var(--ink);
+}
+.icon-btn-row {
+  width: 30px;
+  height: 30px;
+  flex: 0 0 30px;
+  border-radius: 7px;
+}
+.icon-btn.is-spinning {
+  pointer-events: none;
+  opacity: 0.72;
+}
+.icon-btn.is-spinning svg {
+  animation: ft-spin 650ms linear infinite;
+}
 
 .btn:focus-visible,
 .icon-btn:focus-visible,
@@ -434,6 +457,11 @@ code { font-family: var(--font-mono); font-size: 12px; }
 }
 
 /* Bottom-left Account / Instance Switcher */
+.nav-group-sep {
+  margin-top: 6px;
+  padding-top: 10px;
+  border-top: 1px solid var(--soft-line);
+}
 .sidebar-footer {
   position: relative;
   display: flex;
@@ -441,11 +469,6 @@ code { font-family: var(--font-mono); font-size: 12px; }
   gap: 6px;
   padding-top: 10px;
   border-top: 1px solid var(--line);
-}
-#settings-shortcut-btn.active {
-  color: var(--accent-strong);
-  background: color-mix(in srgb, var(--accent) 14%, transparent);
-  border-color: color-mix(in srgb, var(--accent) 35%, transparent);
 }
 .account-switcher {
   flex: 1;
@@ -539,6 +562,7 @@ body.player-open .main-content.is-table-viewport { padding-bottom: 84px; }
 .main-content.is-table-viewport > #artist-content,
 .main-content.is-table-viewport > #album-content,
 .main-content.is-table-viewport > #lyrics-content,
+.main-content.is-table-viewport > #enrich-content,
 .main-content.is-table-viewport > #ingest-content {
   flex: 1 1 0;
   min-height: 280px;
@@ -729,8 +753,10 @@ body.is-resizing-col * {
   position: sticky;
   right: 0;
   z-index: 2;
-  text-align: right;
+  text-align: center;
   white-space: nowrap;
+  padding-left: 6px;
+  padding-right: 6px;
 }
 .data-table th.sticky-col {
   background: color-mix(in srgb, var(--surface) 75%, var(--surface-raised));

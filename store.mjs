@@ -4,7 +4,7 @@ import { dirname, join } from 'node:path';
 import { mkdir, readFile, rename, writeFile } from 'node:fs/promises';
 import { secrets } from 'just-secrets';
 import { DEFAULT_FOLDER_LANG_MAP, targetUrl } from './core.mjs';
-import { DEFAULT_AI_CONFIG } from './ai.mjs';
+import { AI_PROTOCOLS, AI_SOURCES, DEFAULT_AI_CONFIG, effectiveAiBaseUrl, resolveAiEndpointMeta } from './ai.mjs';
 
 const VAULT_SERVICE = 'FlareTune.manager';
 const STORE_VERSION = 1;
@@ -42,6 +42,65 @@ function emptyStore() {
   };
 }
 
+function providerFromProtocol(kind, protocol) {
+  if (protocol === 'ollama' || kind === 'ollama') return 'ollama';
+  if (protocol === 'gemini_native') return 'gemini';
+  return 'openai';
+}
+
+function normalizeAiPlan(raw) {
+  if (!raw || typeof raw !== 'object') return null;
+  const id = String(raw.id || '').trim();
+  if (!id) return null;
+  const meta = resolveAiEndpointMeta(raw);
+  const name = String(raw.name || '').trim().slice(0, 80) || AI_SOURCES[meta.kind]?.name || 'AI';
+  return {
+    id,
+    name,
+    kind: meta.kind,
+    protocol: meta.protocol,
+    baseUrl: String(raw.baseUrl ?? '').trim().slice(0, 300),
+    model: String(raw.model || '').trim().slice(0, 160),
+    savedApiKey: Boolean(raw.savedApiKey),
+    updatedAt: typeof raw.updatedAt === 'string' ? raw.updatedAt : '',
+  };
+}
+
+function projectAiConfig(raw = {}) {
+  const input = raw && typeof raw === 'object' ? raw : {};
+  let plans = Array.isArray(input.plans) ? input.plans.map(normalizeAiPlan).filter(Boolean) : [];
+  if (!plans.length && (input.model || input.savedApiKey)) {
+    const meta = resolveAiEndpointMeta(input);
+    plans = [{
+      id: 'default',
+      name: AI_SOURCES[meta.kind]?.name || 'Default AI',
+      kind: meta.kind,
+      protocol: meta.protocol,
+      baseUrl: String(input.baseUrl || '').trim(),
+      model: String(input.model || '').trim(),
+      savedApiKey: Boolean(input.savedApiKey),
+      updatedAt: typeof input.updatedAt === 'string' ? input.updatedAt : '',
+    }];
+  }
+  const activePlan = plans.find((p) => p.id === input.activePlanId) || plans[0] || null;
+  const activeMeta = activePlan ? resolveAiEndpointMeta(activePlan) : resolveAiEndpointMeta(DEFAULT_AI_CONFIG);
+  return {
+    provider: activePlan ? providerFromProtocol(activeMeta.kind, activeMeta.protocol) : DEFAULT_AI_CONFIG.provider,
+    kind: activePlan ? activeMeta.kind : DEFAULT_AI_CONFIG.kind,
+    protocol: activePlan ? activeMeta.protocol : DEFAULT_AI_CONFIG.protocol,
+    baseUrl: activePlan ? effectiveAiBaseUrl(activeMeta.kind, activePlan.baseUrl, activeMeta.protocol) : DEFAULT_AI_CONFIG.baseUrl,
+    model: activePlan ? activePlan.model : '',
+    savedApiKey: activePlan ? Boolean(activePlan.savedApiKey) : false,
+    translationThinking: Boolean(input.translationThinking),
+    translationThinkingEffort: ['low', 'medium', 'high'].includes(input.translationThinkingEffort)
+      ? input.translationThinkingEffort
+      : 'medium',
+    activePlanId: activePlan ? activePlan.id : null,
+    plans,
+    updatedAt: typeof input.updatedAt === 'string' ? input.updatedAt : '',
+  };
+}
+
 function normalizeStore(raw) {
   if (!raw || typeof raw !== 'object') return emptyStore();
   return {
@@ -49,9 +108,7 @@ function normalizeStore(raw) {
     lastInstanceId: typeof raw.lastInstanceId === 'string' ? raw.lastInstanceId : null,
     instances: Array.isArray(raw.instances) ? raw.instances.filter((item) => item && typeof item.id === 'string') : [],
     cfProfiles: Array.isArray(raw.cfProfiles) ? raw.cfProfiles.filter((item) => item && typeof item.id === 'string') : [],
-    aiConfig: raw.aiConfig && typeof raw.aiConfig === 'object'
-      ? { ...DEFAULT_AI_CONFIG, ...raw.aiConfig }
-      : { ...DEFAULT_AI_CONFIG },
+    aiConfig: projectAiConfig(raw.aiConfig),
     ingestPrefs: raw.ingestPrefs && typeof raw.ingestPrefs === 'object'
       ? {
         folderLangEnabled: Boolean(raw.ingestPrefs.folderLangEnabled),
@@ -390,42 +447,138 @@ export class ManagerStore {
 
   async getAiConfig() {
     const data = await this.load();
-    return data.aiConfig || { ...DEFAULT_AI_CONFIG };
+    return projectAiConfig(data.aiConfig);
   }
 
-  async getAiApiKey() {
-    return this.vault.get({ service: VAULT_SERVICE, name: vaultKey('ai', 'default', 'apiKey') });
+  async getAiApiKey(planId) {
+    const cfg = await this.getAiConfig();
+    const targetId = String(planId || cfg.activePlanId || 'default');
+    return this.vault.get({ service: VAULT_SERVICE, name: vaultKey('ai', targetId, 'apiKey') });
   }
 
-  async saveAiConfig(input = {}) {
+  async saveAiPlan(input = {}) {
     const data = await this.load();
-    const existing = data.aiConfig || { ...DEFAULT_AI_CONFIG };
-    const provider = ['openai', 'gemini', 'ollama'].includes(input.provider) ? input.provider : existing.provider;
-    const baseUrl = String(input.baseUrl ?? existing.baseUrl ?? '').trim().slice(0, 300);
-    const model = String(input.model ?? existing.model ?? '').trim().slice(0, 120);
-    const next = {
-      provider,
+    const current = projectAiConfig(data.aiConfig);
+    const id = String(input.id || '').trim() || randomUUID();
+    const existing = current.plans.find((p) => p.id === id) || null;
+    const kind = Object.hasOwn(AI_SOURCES, input.kind)
+      ? input.kind
+      : (existing?.kind || resolveAiEndpointMeta(input).kind);
+    const protocol = Object.hasOwn(AI_PROTOCOLS, input.protocol)
+      ? input.protocol
+      : (existing?.protocol || AI_SOURCES[kind]?.protocol || 'chat_completions');
+    const name = String(input.name ?? existing?.name ?? '').trim().slice(0, 80) || AI_SOURCES[kind]?.name || 'AI';
+    const baseUrl = String(input.baseUrl ?? existing?.baseUrl ?? '').trim().slice(0, 300);
+    const model = String(input.model ?? existing?.model ?? '').trim().slice(0, 160);
+    if (!model) throw new Error('请填写或选择模型 ID。');
+
+    const destChanged = Boolean(
+      existing && (
+        existing.kind !== kind
+        || existing.protocol !== protocol
+        || effectiveAiBaseUrl(existing.kind, existing.baseUrl, existing.protocol)
+          !== effectiveAiBaseUrl(kind, baseUrl, protocol)
+      ),
+    );
+
+    const plan = {
+      id,
+      name,
+      kind,
+      protocol,
       baseUrl,
       model,
-      savedApiKey: Boolean(existing.savedApiKey),
+      savedApiKey: destChanged ? false : Boolean(existing?.savedApiKey),
       updatedAt: new Date().toISOString(),
     };
     const warnings = [];
-    if (input.clearApiKey) {
-      await this.vault.delete({ service: VAULT_SERVICE, name: vaultKey('ai', 'default', 'apiKey') }).catch(() => {});
-      next.savedApiKey = false;
-    } else if (input.apiKey) {
+    if (input.clearApiKey || (destChanged && !input.apiKey)) {
+      await this.vault.delete({ service: VAULT_SERVICE, name: vaultKey('ai', id, 'apiKey') }).catch(() => {});
+      plan.savedApiKey = false;
+    }
+    if (input.apiKey) {
       const secret = String(input.apiKey).trim();
       try {
-        await this.vault.set({ service: VAULT_SERVICE, name: vaultKey('ai', 'default', 'apiKey'), value: secret });
-        next.savedApiKey = true;
+        await this.vault.set({ service: VAULT_SERVICE, name: vaultKey('ai', id, 'apiKey'), value: secret });
+        plan.savedApiKey = true;
       } catch {
         warnings.push('系统凭据库不可用，AI API Key 未持久保存。');
       }
     }
-    data.aiConfig = next;
+
+    const plans = existing
+      ? current.plans.map((p) => (p.id === id ? plan : p))
+      : [...current.plans, plan];
+    const activePlanId = input.setActive || !current.activePlanId ? id : current.activePlanId;
+    data.aiConfig = projectAiConfig({
+      ...current,
+      plans,
+      activePlanId,
+      updatedAt: new Date().toISOString(),
+    });
     await this.persist(data);
-    return { aiConfig: next, warning: warnings.join(' ') };
+    return { plan, aiConfig: data.aiConfig, warning: warnings.join(' ') };
+  }
+
+  async deleteAiPlan(id) {
+    const data = await this.load();
+    const current = projectAiConfig(data.aiConfig);
+    const target = current.plans.find((p) => p.id === id);
+    if (!target) throw new Error('未找到指定的 AI 方案。');
+    await this.vault.delete({ service: VAULT_SERVICE, name: vaultKey('ai', id, 'apiKey') }).catch(() => {});
+    const plans = current.plans.filter((p) => p.id !== id);
+    const activePlanId = current.activePlanId === id ? (plans[0]?.id || null) : current.activePlanId;
+    data.aiConfig = projectAiConfig({
+      ...current,
+      plans,
+      activePlanId,
+      updatedAt: new Date().toISOString(),
+    });
+    await this.persist(data);
+    return { deleted: target, aiConfig: data.aiConfig };
+  }
+
+  async saveAiConfig(input = {}) {
+    const data = await this.load();
+    const current = projectAiConfig(data.aiConfig);
+    // Support legacy single-config payload (provider/baseUrl/model/apiKey) transparently
+    const hasEndpointFields = input.provider !== undefined || input.kind !== undefined
+      || input.protocol !== undefined || input.baseUrl !== undefined
+      || input.model !== undefined || input.apiKey !== undefined || input.clearApiKey;
+
+    let next = current;
+    const warnings = [];
+    if (hasEndpointFields) {
+      const targetId = String(input.planId || current.activePlanId || 'default');
+      const saved = await this.saveAiPlan({
+        ...input,
+        id: targetId,
+        setActive: true,
+      });
+      next = saved.aiConfig;
+      if (saved.warning) warnings.push(saved.warning);
+    }
+
+    const activePlanId = input.activePlanId !== undefined
+      ? (next.plans.some((p) => p.id === input.activePlanId) ? input.activePlanId : next.activePlanId)
+      : next.activePlanId;
+    const translationThinking = input.translationThinking !== undefined
+      ? Boolean(input.translationThinking)
+      : Boolean(next.translationThinking);
+    const translationThinkingEffort = ['low', 'medium', 'high'].includes(input.translationThinkingEffort)
+      ? input.translationThinkingEffort
+      : (next.translationThinkingEffort || 'medium');
+
+    const latest = await this.load();
+    latest.aiConfig = projectAiConfig({
+      ...next,
+      activePlanId,
+      translationThinking,
+      translationThinkingEffort,
+      updatedAt: new Date().toISOString(),
+    });
+    await this.persist(latest);
+    return { aiConfig: latest.aiConfig, warning: warnings.join(' ') };
   }
 
   async getIngestPrefs() {

@@ -1,9 +1,9 @@
 import {
-  api, coverThumbHtml, esc, formatBytes, getLangOptions, langLabel, skeletonTableHtml, toast,
+  ICONS, api, coverThumbHtml, esc, formatBytes, getLangOptions, langLabel, skeletonTableHtml, toast, withSpin,
 } from './api.js';
 import { L } from './i18n.js';
 import { openAiLanguageTaggerDialog } from './ai-tagger.js';
-import { createTableColumns } from './table-columns.js';
+import { createTableColumns, preserveTableScroll, scrollTableToTop } from './table-columns.js';
 
 const RECENT_DIRS_KEY = 'ft_manager_recent_dirs';
 
@@ -305,8 +305,8 @@ export function createIngestView(app, state, ensureFfmpeg) {
             <button type="button" class="seg-btn ${state.ingestFilter === 'dup' ? 'active' : ''}" data-iflt="dup">${L('疑似重复', 'Possible Duplicates')}</button>
           </div>
           <input id="ingest-search" class="search-input" type="search" placeholder="${esc(L('筛选已扫描曲目（歌名、歌手、专辑、路径）…', 'Filter scanned tracks (title, artist, album, path)…'))}" value="${esc(state.ingestQ)}" />
-          <button type="button" id="ingest-cols-btn" class="btn btn-sm">${L('列设置', 'Columns')}</button>
-          <button type="button" id="ingest-rescan-btn" class="btn btn-sm" title="${esc(L('重新读取磁盘文件（改名、增删文件后点击刷新）', 'Rescan disk folder after renaming, adding, or removing files'))}">${L('刷新列表', 'Refresh')}</button>
+          <button type="button" id="ingest-cols-btn" class="icon-btn icon-btn-outline" title="${esc(L('自定义列宽与顺序', 'Customize columns'))}" aria-label="${esc(L('列设置', 'Columns'))}">${ICONS.columns}</button>
+          <button type="button" id="ingest-rescan-btn" class="icon-btn icon-btn-outline" title="${esc(L('重新读取磁盘文件（改名、增删文件后点击刷新）', 'Rescan disk folder after renaming, adding, or removing files'))}" aria-label="${esc(L('刷新列表', 'Refresh'))}">${ICONS.refresh}</button>
         </div>
         <div id="ingest-action-row" class="ingest-batch-bar">
           <div class="ingest-batch-left">
@@ -369,7 +369,7 @@ export function createIngestView(app, state, ensureFfmpeg) {
       }
     });
     document.getElementById('ingest-scan-btn')?.addEventListener('click', () => doScan());
-    document.getElementById('ingest-rescan-btn')?.addEventListener('click', () => doScan(state.scannedPath));
+    document.getElementById('ingest-rescan-btn')?.addEventListener('click', (e) => withSpin(e.currentTarget, () => doScan(state.scannedPath)));
     document.getElementById('ingest-cols-btn')?.addEventListener('click', () => ingestCols.openConfigDialog(app, renderIngestBody));
     document.getElementById('ingest-path')?.addEventListener('keydown', (e) => {
       if (e.key === 'Enter') { e.preventDefault(); doScan(); }
@@ -483,11 +483,12 @@ export function createIngestView(app, state, ensureFfmpeg) {
     const pageFiles = files.slice(start, start + state.ingestPageSize);
 
     const checkAllHtml = `<input type="checkbox" id="ingest-check-all" ${files.length && files.every((f) => state.selectedLocalIds.has(f.id)) ? 'checked' : ''} />`;
-    box.innerHTML = `
+    preserveTableScroll(box, () => {
+      box.innerHTML = `
       <div class="table-wrap">
         <table class="data-table data-table-resizable" id="ingest-data-table">
-          ${ingestCols.renderColGroup({ hasCheck: true, actionWidth: 74 })}
-          <thead>${ingestCols.renderHeaderCells({ checkAllHtml, actionWidth: 74 })}</thead>
+          ${ingestCols.renderColGroup({ hasCheck: true, actionWidth: 48 })}
+          <thead>${ingestCols.renderHeaderCells({ checkAllHtml, actionWidth: 48 })}</thead>
           <tbody>
             ${pageFiles.length ? pageFiles.map((f) => {
               const checked = state.selectedLocalIds.has(f.id);
@@ -495,7 +496,7 @@ export function createIngestView(app, state, ensureFfmpeg) {
                 <tr data-local-id="${esc(f.id)}" class="${checked ? 'selected' : ''}">
                   <td><input type="checkbox" class="local-check" data-id="${esc(f.id)}" ${checked ? 'checked' : ''} /></td>
                   ${ingestCols.renderRowCells(f)}
-                  <td class="sticky-col"><button type="button" class="btn btn-sm edit-ingest-btn" data-id="${esc(f.id)}">${L('编辑', 'Edit')}</button></td>
+                  <td class="sticky-col"><button type="button" class="icon-btn icon-btn-row edit-ingest-btn" data-id="${esc(f.id)}" title="${esc(L('编辑本地标签', 'Edit Local Tags'))}" aria-label="${esc(L(`编辑 · ${f.title}`, `Edit · ${f.title}`))}">${ICONS.pencil}</button></td>
                 </tr>`;
             }).join('') : `<tr><td colspan="${ingestCols.totalColSpan({ hasCheck: true, hasAction: true })}" class="empty-state">${L('没有匹配的本地音频', 'No matching local audio files')}</td></tr>`}
           </tbody>
@@ -510,6 +511,7 @@ export function createIngestView(app, state, ensureFfmpeg) {
         </div>
       </div>
     `;
+    });
 
     ingestCols.bindResize(document.getElementById('ingest-data-table'));
     document.getElementById('ingest-check-all')?.addEventListener('change', (e) => {
@@ -541,8 +543,8 @@ export function createIngestView(app, state, ensureFfmpeg) {
       const file = state.scannedFiles.find((f) => f.id === btn.dataset.id);
       if (file) openIngestEditDialog(file);
     }));
-    document.getElementById('ing-prev')?.addEventListener('click', () => { state.ingestPage = Math.max(0, state.ingestPage - 1); renderIngestBody(); });
-    document.getElementById('ing-next')?.addEventListener('click', () => { state.ingestPage = Math.min(totalPages - 1, state.ingestPage + 1); renderIngestBody(); });
+    document.getElementById('ing-prev')?.addEventListener('click', () => { state.ingestPage = Math.max(0, state.ingestPage - 1); renderIngestBody(); scrollTableToTop(box); });
+    document.getElementById('ing-next')?.addEventListener('click', () => { state.ingestPage = Math.min(totalPages - 1, state.ingestPage + 1); renderIngestBody(); scrollTableToTop(box); });
   }
 
   return {

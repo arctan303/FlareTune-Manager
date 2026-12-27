@@ -80,7 +80,7 @@ export function mountSingleEntityPicker(container, {
   const emit = () => onChange(selected);
 
   async function search(q) {
-    const params = new URLSearchParams({ source, q, limit: '15', offset: '0' });
+    const params = new URLSearchParams({ source, q, limit: '15', offset: '0', compact: '1' });
     const data = await api(`${endpoint}?${params.toString()}`);
     results = kind === 'album' ? (data.albums || []) : (data.artists || []);
     renderDropdown();
@@ -183,7 +183,7 @@ export function mountMultiArtistPicker(container, { initialArtists = [], source 
   const emit = () => onChange([...list]);
 
   async function search(q) {
-    const params = new URLSearchParams({ source, q, limit: '15', offset: '0' });
+    const params = new URLSearchParams({ source, q, limit: '15', offset: '0', compact: '1' });
     const data = await api(`/api/catalog/artists?${params.toString()}`);
     results = (data.artists || []).filter((a) => !list.some((x) => x.id === a.id));
     renderDropdown();

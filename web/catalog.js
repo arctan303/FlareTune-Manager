@@ -1,6 +1,6 @@
 import {
-  api, apiUpload, availabilityLabel, confirmDialog, coverSrc, coverThumbHtml, esc,
-  formatDuration, getLangOptions, langLabel, skeletonTableHtml, sourceBadgeHtml, sourceLabel, toast, withBusy,
+  ICONS, api, apiUpload, availabilityLabel, confirmDialog, coverSrc, coverThumbHtml, esc,
+  formatDuration, getLangOptions, langLabel, skeletonTableHtml, sourceBadgeHtml, sourceLabel, toast, withBusy, withSpin,
 } from './api.js';
 import { L } from './i18n.js';
 import { openAiLanguageTaggerDialog } from './ai-tagger.js';
@@ -8,7 +8,7 @@ import { createEntityCatalogViews } from './catalog-entities.js';
 import { createLyricsCatalogView } from './catalog-lyrics.js';
 import { mountCoverField, mountMultiArtistPicker, mountSingleEntityPicker } from './catalog-pickers.js';
 import { createIngestView } from './ingest.js';
-import { createTableColumns } from './table-columns.js';
+import { createTableColumns, preserveTableScroll, scrollTableToTop } from './table-columns.js';
 
 function langSelectHtml(name, selected = '', includeKeep = false) {
   const baseOpts = getLangOptions();
@@ -49,6 +49,7 @@ export function createCatalogController(app) {
     total: 0,
     allTotal: null,
     selectedIds: new Set(),
+    selectedTrackMap: new Map(),
     scannedPath: '',
     scannedFiles: [],
     ingestQ: '',
@@ -97,7 +98,6 @@ export function createCatalogController(app) {
         <button type="button" class="page-tab ${activeTab === 'tracks' ? 'active' : ''}" data-ctab="tracks">${L('歌曲', 'Tracks')}</button>
         <button type="button" class="page-tab ${activeTab === 'artists' ? 'active' : ''}" data-ctab="artists">${L('歌手', 'Artists')}</button>
         <button type="button" class="page-tab ${activeTab === 'albums' ? 'active' : ''}" data-ctab="albums">${L('专辑', 'Albums')}</button>
-        <button type="button" class="page-tab ${activeTab === 'lyrics' ? 'active' : ''}" data-ctab="lyrics">${L('歌词', 'Lyrics')}</button>
       </div>
     `;
   }
@@ -113,9 +113,9 @@ export function createCatalogController(app) {
     return renderCatalogTabs(active, right);
   });
 
-  const lyricsView = createLyricsCatalogView(app, (active, right) => {
-    setTimeout(bindCatalogTabClicks, 0);
-    return renderCatalogTabs(active, right);
+  const lyricsView = createLyricsCatalogView(app, {
+    openLoudnessBackfill: openLoudnessBackfillDialog,
+    ensureFfmpeg,
   });
 
   async function switchCatalogTab(tab, { forceReload = false } = {}) {
@@ -124,10 +124,9 @@ export function createCatalogController(app) {
     if (tab === 'tracks') await showTracks({ forceReload });
     else if (tab === 'artists') await entities.showArtists({ forceReload });
     else if (tab === 'albums') await entities.showAlbums({ forceReload });
-    else if (tab === 'lyrics') await lyricsView.showLyrics({ forceReload });
   }
 
-  async function loadTracks({ resetPage = false, keepSelection = false } = {}) {
+  async function loadTracks({ resetPage = false, keepSelection = false, scrollTop = false } = {}) {
     if (resetPage) {
       state.pageIndex = 0;
       state.cursorHistory = [''];
@@ -149,13 +148,22 @@ export function createCatalogController(app) {
     }
     state.nextCursor = data.nextCursor || null;
     if (state.nextCursor) state.cursorHistory[state.pageIndex + 1] = state.nextCursor;
-    if (!keepSelection) state.selectedIds.clear();
+    if (!keepSelection) {
+      state.selectedIds.clear();
+      state.selectedTrackMap.clear();
+    } else {
+      for (const t of state.tracks) {
+        if (state.selectedIds.has(t.id)) state.selectedTrackMap.set(t.id, t);
+      }
+    }
 
     const allBtn = document.querySelector('[data-source="all"]');
     if (allBtn && state.allTotal != null) allBtn.textContent = L(`全部 (${state.allTotal})`, `All (${state.allTotal})`);
 
-    if (document.getElementById('cat-content')) renderTracksBody();
-    else renderTracksShell();
+    if (document.getElementById('cat-content')) {
+      renderTracksBody();
+      if (scrollTop) scrollTableToTop(document.getElementById('cat-content'));
+    } else renderTracksShell();
   }
 
   async function showTracks({ forceReload = false } = {}) {
@@ -206,14 +214,130 @@ export function createCatalogController(app) {
     });
   }
 
+  function openDeleteTracksDialog(items, { single = false, onDeleted } = {}) {
+    if (!items.length) return;
+    const localItems = items.filter((t) => !t.source || t.source === 'local');
+    const extItems = items.filter((t) => t.source && t.source !== 'local');
+    const inst = app.getState().activeInstance || {};
+    const hasD1 = Boolean(inst.cfProfileId && inst.d1DatabaseId);
+    const hasR2 = Boolean(inst.cfProfileId && inst.r2Bucket);
+    const title = single
+      ? (extItems.length ? L('移出曲库', 'Remove from Catalog') : L(`删除曲目 · ${items[0].title}`, `Delete Track · ${items[0].title}`))
+      : L(`删除 / 移出曲目（${items.length} 首）`, `Delete / Remove Tracks (${items.length})`);
+
+    const summaryText = localItems.length && extItems.length
+      ? L(`已选 ${localItems.length} 首本地曲目（永久删除）与 ${extItems.length} 首外源曲目（移出曲库，不影响歌单与收藏）。`, `${localItems.length} local tracks (permanent delete) and ${extItems.length} external tracks (removed from catalog; playlists unaffected).`)
+      : (localItems.length
+        ? L(`确定删除 ${localItems.length === 1 ? `「${localItems[0].title}」` : `所选 ${localItems.length} 首本地曲目`}？默认模式下，被歌单、播放记录、断点或歌词引用的曲目会被服务端保护跳过。`, `Delete ${localItems.length === 1 ? `"${localItems[0].title}"` : `${localItems.length} selected local tracks`}? By default, tracks referenced by playlists, playback history, checkpoints, or lyrics are protected.`)
+        : L(`确定将 ${extItems.length === 1 ? `「${extItems[0].title}」` : `所选 ${extItems.length} 首外源曲目`}移出曲库（撤销手动修改，不影响歌单与收藏）？`, `Remove ${extItems.length === 1 ? `"${extItems[0].title}"` : `${extItems.length} external tracks`} from catalog? Playlists and favorites are unaffected.`));
+
+    app.openDialog(title, `
+      <form id="delete-tracks-form" class="form-stack">
+        <div class="readonly-box">${esc(summaryText)}</div>
+        ${localItems.length ? `
+          <div class="col-config-list">
+            <div class="col-config-row" style="flex-direction:column;align-items:stretch;gap:8px">
+              <label class="check-row" style="color:var(--ink)">
+                <input type="checkbox" name="force" id="del-force-chk" ${hasD1 ? '' : 'disabled'} />
+                <span><strong>${L('强制清理关联引用（歌单条目、播放记录、断点与歌词记录）', 'Force-clear linked references (playlists, play history, checkpoints & lyrics)')}</strong></span>
+              </label>
+              ${!hasD1 ? `<div class="track-sub">${L('需先在「设置 → 当前实例」关联 Cloudflare D1 后启用。', 'Link Cloudflare D1 in Settings → Current Instance to enable.')}</div>` : ''}
+              <div id="del-impact-box" class="readonly-box hidden" style="font-size:12px"></div>
+            </div>
+            <div class="col-config-row" style="flex-direction:column;align-items:stretch;gap:4px">
+              <label class="check-row" style="color:var(--ink)">
+                <input type="checkbox" name="deleteR2" id="del-r2-chk" ${hasR2 ? '' : 'disabled'} />
+                <span><strong>${L('同时删除 R2 中的音频与歌词文件', 'Also delete audio & lyrics files in R2')}</strong></span>
+              </label>
+              <div class="track-sub">${hasR2 ? L('不勾选则保留 R2 文件，后续可在「巡检与状态」里统一清理孤儿文件。', 'Leave unchecked to keep R2 files and clean them later in Audit & Status.') : L('需先在「设置 → 当前实例」关联 Cloudflare R2 后启用。', 'Link Cloudflare R2 in Settings → Current Instance to enable.')}</div>
+            </div>
+          </div>
+        ` : ''}
+        <div class="form-actions">
+          <button type="button" id="del-cancel-btn" class="btn">${L('取消', 'Cancel')}</button>
+          <button type="submit" id="del-confirm-btn" class="btn btn-danger">${L('确定删除', 'Confirm Delete')}</button>
+        </div>
+      </form>
+    `);
+
+    const forceChk = document.getElementById('del-force-chk');
+    const impactBox = document.getElementById('del-impact-box');
+    let previewLoaded = false;
+
+    forceChk?.addEventListener('change', async () => {
+      if (!impactBox) return;
+      if (!forceChk.checked) {
+        impactBox.classList.add('hidden');
+        return;
+      }
+      impactBox.classList.remove('hidden');
+      if (previewLoaded) return;
+      impactBox.textContent = L('正在查询 D1 数据库中的关联引用…', 'Checking linked references in D1…');
+      try {
+        const res = await api('/api/catalog/tracks/delete-preview', {
+          method: 'POST',
+          body: { ids: localItems.map((t) => t.id) },
+        });
+        previewLoaded = true;
+        const c = res.counts || {};
+        const parts = [
+          c.playlistItems ? L(`歌单条目 ${c.playlistItems} 条`, `${c.playlistItems} playlist items`) : '',
+          c.playRecords ? L(`播放/历史记录 ${c.playRecords} 条`, `${c.playRecords} playback/history rows`) : '',
+          c.checkpoints ? L(`播放断点 ${c.checkpoints} 个`, `${c.checkpoints} checkpoints`) : '',
+          c.lyrics ? L(`歌词记录 ${c.lyrics} 条`, `${c.lyrics} lyric records`) : '',
+        ].filter(Boolean);
+        const r2Total = (c.audioFiles || 0) + (c.lyricFiles || 0);
+        impactBox.innerHTML = parts.length
+          ? `<strong>${L('预计将一并清理：', 'Will also remove: ')}</strong>${esc(parts.join(' · '))}${r2Total ? `<div class="track-sub" style="margin-top:4px">${L(`若同时勾选下方 R2 清理，还将删除约 ${r2Total} 个 R2 媒体/歌词对象。`, `If R2 cleanup is also checked, ~${r2Total} R2 audio/lyric objects will be deleted.`)}</div>` : ''}`
+          : L('未发现关联引用，可直接安全删除。', 'No linked references found; safe to delete directly.');
+      } catch (err) {
+        impactBox.innerHTML = `<span style="color:var(--danger)">${esc(err.message)}</span>`;
+      }
+    });
+
+    document.getElementById('del-cancel-btn')?.addEventListener('click', app.closeDialog);
+    document.getElementById('delete-tracks-form')?.addEventListener('submit', async (e) => {
+      e.preventDefault();
+      const submitBtn = document.getElementById('del-confirm-btn');
+      const force = Boolean(document.getElementById('del-force-chk')?.checked);
+      const deleteR2 = Boolean(document.getElementById('del-r2-chk')?.checked);
+      await withBusy(submitBtn, async () => {
+        try {
+          if (single && items.length === 1) {
+            const target = items[0];
+            await api(`/api/catalog/tracks/${encodeURIComponent(target.id)}`, {
+              method: 'DELETE',
+              body: { expectedUpdatedAt: target.updatedAt, force, deleteR2 },
+            });
+            toast(extItems.length ? L('已移出曲库。', 'Removed from catalog.') : L('已删除曲目。', 'Track deleted.'), 'success');
+            app.closeDialog();
+            if (state.tracksLoaded) await loadTracks();
+            if (onDeleted) onDeleted();
+          } else {
+            await api('/api/catalog/tracks/batch-delete', {
+              method: 'POST',
+              body: { items, async: true, force, deleteR2 },
+            });
+            toast(L(`已启动${force ? '强制' : ''}批量删除任务（${items.length} 首），可在左下角任务队列查看进度与明细。`, `Batch delete started (${items.length} tracks). Check Task Queue for progress and details.`), 'success');
+            state.selectedIds.clear();
+            state.selectedTrackMap.clear();
+            app.closeDialog();
+            renderTracksBody();
+            app.refreshTasks();
+          }
+        } catch (err) { toast(err.message, 'error'); }
+      }, L('提交中…', 'Deleting…'));
+    });
+  }
+
   function openBatchEditDialog() {
     const ids = [...state.selectedIds];
     if (!ids.length) return;
     if (ids.length === 1) {
-      const one = state.tracks.find((t) => t.id === ids[0]);
+      const one = state.selectedTrackMap.get(ids[0]) || state.tracks.find((t) => t.id === ids[0]);
       if (one) return openSingleTrackDialog(one);
     }
-    const items = ids.map((id) => state.tracks.find((t) => t.id === id)).filter(Boolean);
+    const items = ids.map((id) => state.selectedTrackMap.get(id) || state.tracks.find((t) => t.id === id)).filter(Boolean);
     const localCount = items.filter((t) => !t.source || t.source === 'local').length;
     const extCount = items.length - localCount;
 
@@ -229,12 +353,9 @@ export function createCatalogController(app) {
           <div class="field"><span>${L('统一关联歌手', 'Artists')}</span><div id="batch-artist-picker"></div></div>
           <div class="field"><span>${L('统一关联专辑', 'Album')}</span><div id="batch-album-picker"></div></div>
         </div>
-        <div class="form-actions" style="justify-content:space-between">
-          <button type="button" id="batch-delete-btn" class="btn btn-danger">${L('批量删除 / 移出', 'Batch Delete / Remove')}</button>
-          <div class="row-actions">
-            <button type="button" id="batch-cancel-btn" class="btn">${L('取消', 'Cancel')}</button>
-            <button type="submit" class="btn btn-primary">${L('应用修改', 'Apply Changes')}</button>
-          </div>
+        <div class="form-actions">
+          <button type="button" id="batch-cancel-btn" class="btn">${L('取消', 'Cancel')}</button>
+          <button type="submit" class="btn btn-primary">${L('应用修改', 'Apply Changes')}</button>
         </div>
       </form>
     `);
@@ -255,30 +376,24 @@ export function createCatalogController(app) {
     document.getElementById('batch-cancel-btn')?.addEventListener('click', app.closeDialog);
     document.getElementById('batch-edit-form')?.addEventListener('submit', async (e) => {
       e.preventDefault();
+      const submitBtn = e.currentTarget.querySelector('button[type="submit"]');
       const fd = new FormData(e.currentTarget);
       const patch = {};
       if (fd.get('language') !== '__keep__') patch.language = fd.get('language');
       if (batchArtists?.length) patch.artistIds = batchArtists.map((a) => a.id);
       if (batchAlbum?.id) patch.albumId = batchAlbum.id;
       if (!Object.keys(patch).length) return toast(L('请至少选择一项要修改的内容。', 'Choose at least one field to update.'), 'error');
-      const res = await api('/api/catalog/tracks/batch-update', { method: 'POST', body: { items, patch } });
-      toast(L(
-        `批量更新完成：成功 ${res.succeeded}${res.skipped ? `，跳过 ${res.skipped}` : ''}，失败 ${res.failed}`,
-        `Batch update done: ${res.succeeded} succeeded${res.skipped ? `, ${res.skipped} skipped` : ''}, ${res.failed} failed`,
-      ));
-      app.closeDialog();
-      await loadTracks();
-    });
-    document.getElementById('batch-delete-btn')?.addEventListener('click', async () => {
-      if (!await confirmDialog({
-        title: L('批量删除 / 移出曲目', 'Batch Delete / Remove Tracks'),
-        message: L(`确定删除/移出所选的 ${items.length} 首曲目？`, `Delete or remove the ${items.length} selected tracks?`),
-        danger: true,
-      })) return;
-      const res = await api('/api/catalog/tracks/batch-delete', { method: 'POST', body: { items } });
-      toast(L(`批量处理完成：成功 ${res.succeeded}，失败 ${res.failed}`, `Batch completed: ${res.succeeded} succeeded, ${res.failed} failed`), res.failed ? 'warn' : 'success');
-      app.closeDialog();
-      await loadTracks();
+      await withBusy(submitBtn, async () => {
+        try {
+          await api('/api/catalog/tracks/batch-update', { method: 'POST', body: { items, patch, async: true } });
+          toast(L(`已启动批量更新任务（${items.length} 首），可在左下角任务队列查看进度。`, `Batch update started (${items.length} tracks). Check Task Queue for progress.`), 'success');
+          state.selectedIds.clear();
+          state.selectedTrackMap.clear();
+          app.closeDialog();
+          renderTracksBody();
+          app.refreshTasks();
+        } catch (err) { toast(err.message, 'error'); }
+      }, L('提交中…', 'Submitting…'));
     });
   }
 
@@ -430,6 +545,7 @@ export function createCatalogController(app) {
           const idx = state.tracks.findIndex((t) => t.id === track.id);
           if (idx >= 0) {
             state.tracks[idx] = { ...state.tracks[idx], trackGainDb: res.trackGainDb };
+            if (state.selectedTrackMap.has(track.id)) state.selectedTrackMap.set(track.id, state.tracks[idx]);
             if (document.getElementById('cat-content')) renderTracksBody();
           }
           toast(L(`响度已更新：${valText}`, `Loudness updated: ${valText}`));
@@ -472,37 +588,15 @@ export function createCatalogController(app) {
         const res = await api(`/api/catalog/tracks/${encodeURIComponent(track.id)}`, { method: 'PUT', body });
         const idx = state.tracks.findIndex((t) => t.id === track.id);
         if (idx >= 0 && res.track) state.tracks[idx] = res.track;
+        if (res.track && state.selectedTrackMap.has(track.id)) state.selectedTrackMap.set(track.id, res.track);
         toast(L('已保存曲目信息。', 'Track saved.'));
         app.closeDialog();
         if (document.getElementById('cat-content')) renderTracksBody();
         if (onSaved) onSaved();
       } catch (err) { toast(err.message, 'error'); }
     });
-    document.getElementById('single-delete-btn')?.addEventListener('click', async () => {
-      const msg = isExternal
-        ? L(
-          `确定将三方曲目「${track.title}」移出曲库（将撤销手动修改，不影响歌单与收藏）？`,
-          `Remove external track "${track.title}" from catalog? Manual edits will be discarded; playlists and favorites are unaffected.`,
-        )
-        : L(
-          `确定永久删除本地曲目「${track.title}」（已被歌单或历史引用的曲目会被保护拒绝）？`,
-          `Permanently delete local track "${track.title}"? Tracks referenced by playlists or history are protected.`,
-        );
-      if (!await confirmDialog({
-        title: isExternal ? L('移出曲库', 'Remove from Catalog') : L('删除曲目', 'Delete Track'),
-        message: msg,
-        danger: true,
-      })) return;
-      try {
-        await api(`/api/catalog/tracks/${encodeURIComponent(track.id)}`, {
-          method: 'DELETE',
-          body: { expectedUpdatedAt: track.updatedAt },
-        });
-        toast(isExternal ? L('已移出曲库。', 'Removed from catalog.') : L('已删除曲目。', 'Track deleted.'));
-        app.closeDialog();
-        if (state.tracksLoaded) await loadTracks();
-        if (onSaved) onSaved();
-      } catch (err) { toast(err.message, 'error'); }
+    document.getElementById('single-delete-btn')?.addEventListener('click', () => {
+      openDeleteTracksDialog([track], { single: true, onDeleted: onSaved });
     });
   }
 
@@ -510,9 +604,7 @@ export function createCatalogController(app) {
     const main = document.getElementById('main-content');
     main.innerHTML = `
       ${renderCatalogTabs('tracks', `
-        <button type="button" id="cat-refresh-btn" class="btn btn-sm">${L('刷新', 'Refresh')}</button>
-        <button type="button" id="cat-loudness-btn" class="btn btn-sm">${L('批量补算响度', 'Backfill Loudness')}</button>
-        <button type="button" id="cat-reconcile-btn" class="btn btn-sm">${L('元数据核验', 'Reconcile Metadata')}</button>
+        <button type="button" id="cat-refresh-btn" class="icon-btn icon-btn-outline" title="${esc(L('刷新列表', 'Refresh'))}" aria-label="${esc(L('刷新列表', 'Refresh'))}">${ICONS.refresh}</button>
         <a id="cat-export-csv" class="btn btn-sm" href="${esc(buildExportHref())}">${L('导出 CSV', 'Export CSV')}</a>
       `)}
       <div class="toolbar-stack">
@@ -533,7 +625,7 @@ export function createCatalogController(app) {
             <input type="checkbox" id="cat-missing-loudness" ${state.missingLoudnessOnly ? 'checked' : ''} />
             <span>${L('仅看缺响度（本地）', 'Missing loudness only (Local)')}</span>
           </label>
-          <button type="button" id="cat-cols-btn" class="btn btn-sm" style="margin-left:auto">${L('列设置', 'Columns')}</button>
+          <button type="button" id="cat-cols-btn" class="icon-btn icon-btn-outline" style="margin-left:auto" title="${esc(L('自定义列宽与顺序', 'Customize columns'))}" aria-label="${esc(L('列设置', 'Columns'))}">${ICONS.columns}</button>
         </div>
       </div>
       <div id="cat-content"></div>
@@ -577,18 +669,10 @@ export function createCatalogController(app) {
       syncExportHref();
       loadTracks({ resetPage: true }).catch((err) => toast(err.message, 'error'));
     });
-    document.getElementById('cat-refresh-btn')?.addEventListener('click', () => {
-      loadTracks({ keepSelection: true }).catch((err) => toast(err.message, 'error'));
+    document.getElementById('cat-refresh-btn')?.addEventListener('click', (e) => {
+      withSpin(e.currentTarget, () => loadTracks({ keepSelection: true })).catch((err) => toast(err.message, 'error'));
     });
     document.getElementById('cat-cols-btn')?.addEventListener('click', () => trackCols.openConfigDialog(app, renderTracksBody));
-    document.getElementById('cat-loudness-btn')?.addEventListener('click', openLoudnessBackfillDialog);
-    document.getElementById('cat-reconcile-btn')?.addEventListener('click', async () => {
-      try {
-        await api('/api/catalog/reconcile', { method: 'POST', body: { full: true, recoverSource: true } });
-        toast(L('已启动全量元数据核验与补全任务，可在左下角任务队列查看进度。', 'Full metadata reconciliation started. Check Task Queue for progress.'));
-        app.refreshTasks();
-      } catch (err) { toast(err.message, 'error'); }
-    });
   }
 
   const trackCols = createTableColumns('catalog-tracks', [
@@ -660,13 +744,15 @@ export function createCatalogController(app) {
     const rows = state.tracks;
     const selectedCount = state.selectedIds.size;
     const totalPages = state.total > 0 ? Math.max(1, Math.ceil(state.total / state.pageSize)) : null;
-    const checkAllHtml = `<input type="checkbox" id="cat-check-all" ${rows.length && selectedCount === rows.length ? 'checked' : ''} />`;
+    const allPageChecked = rows.length > 0 && rows.every((r) => state.selectedIds.has(r.id));
+    const checkAllHtml = `<input type="checkbox" id="cat-check-all" ${allPageChecked ? 'checked' : ''} />`;
 
-    box.innerHTML = `
+    preserveTableScroll(box, () => {
+      box.innerHTML = `
       <div class="table-wrap">
         <table class="data-table data-table-resizable" id="cat-tracks-table">
-          ${trackCols.renderColGroup({ hasCheck: true, actionWidth: 74 })}
-          <thead>${trackCols.renderHeaderCells({ checkAllHtml, actionWidth: 74 })}</thead>
+          ${trackCols.renderColGroup({ hasCheck: true, actionWidth: 48 })}
+          <thead>${trackCols.renderHeaderCells({ checkAllHtml, actionWidth: 48 })}</thead>
           <tbody>
             ${rows.length ? rows.map((t) => {
               const checked = state.selectedIds.has(t.id);
@@ -674,7 +760,7 @@ export function createCatalogController(app) {
                 <tr data-track-id="${esc(t.id)}" class="${checked ? 'selected' : ''}">
                   <td><input type="checkbox" class="row-check" data-id="${esc(t.id)}" ${checked ? 'checked' : ''} /></td>
                   ${trackCols.renderRowCells(t)}
-                  <td class="sticky-col"><button type="button" class="btn btn-sm edit-track-btn" data-id="${esc(t.id)}">${L('编辑', 'Edit')}</button></td>
+                  <td class="sticky-col"><button type="button" class="icon-btn icon-btn-row edit-track-btn" data-id="${esc(t.id)}" title="${esc(L('编辑曲目', 'Edit Track'))}" aria-label="${esc(L(`编辑 · ${t.title}`, `Edit · ${t.title}`))}">${ICONS.pencil}</button></td>
                 </tr>`;
             }).join('') : `<tr><td colspan="${trackCols.totalColSpan({ hasCheck: true, hasAction: true })}" class="empty-state">${L('暂无匹配曲目', 'No matching tracks')}</td></tr>`}
           </tbody>
@@ -698,41 +784,58 @@ export function createCatalogController(app) {
           <span>${L(`已选择 <strong>${selectedCount}</strong> 首曲目`, `<strong>${selectedCount}</strong> tracks selected`)}</span>
           <div class="row-actions">
             <button type="button" id="cat-clear-sel" class="btn btn-sm">${L('取消选择', 'Clear')}</button>
+            <button type="button" id="cat-batch-delete" class="btn btn-danger btn-sm">${L('删除', 'Delete')}</button>
             <button type="button" id="cat-ai-lang-btn" class="btn btn-sm">${L('AI 判语种', 'AI Detect Language')}</button>
-            <button type="button" id="cat-open-batch" class="btn btn-primary btn-sm">${L('批量编辑 / 删除', 'Batch Edit / Delete')}</button>
+            <button type="button" id="cat-open-batch" class="btn btn-primary btn-sm">${L('批量编辑', 'Batch Edit')}</button>
           </div>
         </div>` : ''}
     `;
+    });
 
     trackCols.bindResize(document.getElementById('cat-tracks-table'));
     document.getElementById('cat-page-size')?.addEventListener('change', (e) => {
       state.pageSize = Number(e.target.value);
-      loadTracks({ resetPage: true }).catch((err) => toast(err.message, 'error'));
+      loadTracks({ resetPage: true, scrollTop: true }).catch((err) => toast(err.message, 'error'));
     });
     document.getElementById('cat-prev-page')?.addEventListener('click', () => {
       if (state.pageIndex > 0) {
         state.pageIndex -= 1;
-        loadTracks().catch((err) => toast(err.message, 'error'));
+        loadTracks({ keepSelection: true, scrollTop: true }).catch((err) => toast(err.message, 'error'));
       }
     });
     document.getElementById('cat-next-page')?.addEventListener('click', () => {
       if (state.nextCursor) {
         state.pageIndex += 1;
-        loadTracks().catch((err) => toast(err.message, 'error'));
+        loadTracks({ keepSelection: true, scrollTop: true }).catch((err) => toast(err.message, 'error'));
       }
     });
+    const setTrackSelected = (track, checked) => {
+      if (!track) return;
+      if (checked) {
+        state.selectedIds.add(track.id);
+        state.selectedTrackMap.set(track.id, track);
+      } else {
+        state.selectedIds.delete(track.id);
+        state.selectedTrackMap.delete(track.id);
+      }
+    };
     document.getElementById('cat-check-all')?.addEventListener('change', (e) => {
-      if (e.target.checked) rows.forEach((r) => state.selectedIds.add(r.id));
-      else state.selectedIds.clear();
+      rows.forEach((r) => setTrackSelected(r, e.target.checked));
       renderTracksBody();
     });
     document.getElementById('cat-clear-sel')?.addEventListener('click', () => {
       state.selectedIds.clear();
+      state.selectedTrackMap.clear();
       renderTracksBody();
+    });
+    document.getElementById('cat-batch-delete')?.addEventListener('click', () => {
+      const items = [...state.selectedIds].map((id) => state.selectedTrackMap.get(id) || state.tracks.find((t) => t.id === id)).filter(Boolean);
+      if (!items.length) return;
+      openDeleteTracksDialog(items, { single: false });
     });
     document.getElementById('cat-open-batch')?.addEventListener('click', openBatchEditDialog);
     document.getElementById('cat-ai-lang-btn')?.addEventListener('click', () => {
-      const items = [...state.selectedIds].map((id) => state.tracks.find((t) => t.id === id)).filter(Boolean);
+      const items = [...state.selectedIds].map((id) => state.selectedTrackMap.get(id) || state.tracks.find((t) => t.id === id)).filter(Boolean);
       openAiLanguageTaggerDialog(app, {
         items,
         onApply: async (chosen) => {
@@ -763,8 +866,8 @@ export function createCatalogController(app) {
     });
     box.querySelectorAll('.row-check').forEach((cb) => cb.addEventListener('click', (e) => {
       e.stopPropagation();
-      if (cb.checked) state.selectedIds.add(cb.dataset.id);
-      else state.selectedIds.delete(cb.dataset.id);
+      const track = state.tracks.find((t) => t.id === cb.dataset.id);
+      setTrackSelected(track || { id: cb.dataset.id }, cb.checked);
       renderTracksBody();
     }));
     box.querySelectorAll('[data-dbl-play]').forEach((el) => {
@@ -781,8 +884,8 @@ export function createCatalogController(app) {
     }));
     box.querySelectorAll('tbody tr[data-track-id]').forEach((tr) => tr.addEventListener('click', () => {
       const id = tr.dataset.trackId;
-      if (state.selectedIds.has(id)) state.selectedIds.delete(id);
-      else state.selectedIds.add(id);
+      const track = state.tracks.find((t) => t.id === id);
+      setTrackSelected(track || { id }, !state.selectedIds.has(id));
       renderTracksBody();
     }));
   }
@@ -801,6 +904,7 @@ export function createCatalogController(app) {
       state.pageIndex = 0;
       state.cursorHistory = [''];
       state.selectedIds.clear();
+      state.selectedTrackMap.clear();
       state.scannedFiles = [];
       state.selectedLocalIds.clear();
       entities.reset();
@@ -812,17 +916,18 @@ export function createCatalogController(app) {
         state.missingLoudnessOnly = true;
         return showTracks({ forceReload: true });
       }
-      const targetTab = (sub === 'artists' || sub === 'albums' || sub === 'tracks' || sub === 'lyrics')
+      const targetTab = (sub === 'artists' || sub === 'albums' || sub === 'tracks')
         ? sub
         : (state.catalogTab || 'tracks');
       return switchCatalogTab(targetTab);
     },
     showIngest: () => ingestView.showIngest(),
+    showEnrich: () => lyricsView.showLyrics(),
+    refreshEnrichView: () => lyricsView.loadLyrics({ keepSelection: true }),
     refreshActiveView: async () => {
       if (state.catalogTab === 'tracks') return loadTracks({ keepSelection: true });
       if (state.catalogTab === 'artists') return entities.loadArtists({ keepSelection: true });
       if (state.catalogTab === 'albums') return entities.loadAlbums();
-      if (state.catalogTab === 'lyrics') return lyricsView.loadLyrics({ keepSelection: true });
     },
     openTrackEditor: openSingleTrackDialog,
     openArtistEditor: entities.openArtistEditor,

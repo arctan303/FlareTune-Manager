@@ -8,7 +8,7 @@ import {
   folderLanguage, mediaType, randomMediaId, tracksToCsv,
 } from './core.mjs';
 import { classifyTrackLanguages } from './ai.mjs';
-import { createR2DirectClient, uploadDirectToR2 } from './cloudflare.mjs';
+import { CloudflareClient, createR2DirectClient, uploadDirectToR2 } from './cloudflare.mjs';
 import { checkFfmpeg, measureAudioFile, measureRemoteTrack } from './loudness.mjs';
 
 const execFileAsync = promisify(execFile);
@@ -195,16 +195,175 @@ async function resolveR2Direct(session, store) {
   });
 }
 
-export async function handleCatalogRoutes({ request, response, url, session, store, tasks, json, readJson }) {
+const SOURCES_CACHE_TTL_MS = 60_000;
+
+async function getCachedSources(session, { force = false } = {}) {
+  const cached = !force ? session._sourcesCache : null;
+  if (cached && cached.expiresAt > Date.now()) return cached.sources;
+  const [sourcesRes, extRes] = await Promise.all([
+    session.remote.listSources().catch(() => ({ sources: [] })),
+    session.remote.listExtensions().catch(() => ({ extensions: [] })),
+  ]);
+  const sources = buildSourceList(sourcesRes, extRes);
+  session._sourcesCache = { sources, expiresAt: Date.now() + SOURCES_CACHE_TTL_MS };
+  return sources;
+}
+
+const TRACK_ID_SAFE = /^[A-Za-z0-9_-]{1,120}$/u;
+
+async function resolveCfD1R2(session, store, fetchImpl = fetch) {
+  const inst = await store.findInstance(session.instanceId);
+  if (!inst?.cfProfileId) return { instance: inst, client: null, hasD1: false, hasR2: false };
+  const cf = await store.findCfProfile(inst.cfProfileId);
+  if (!cf?.savedApiToken) return { instance: inst, client: null, hasD1: false, hasR2: false };
+  const apiToken = await store.getCfSecret(cf.id, 'apiToken');
+  if (!apiToken) return { instance: inst, client: null, hasD1: false, hasR2: false };
+  const client = new CloudflareClient({ accountId: cf.accountId, apiToken, fetchImpl });
+  return {
+    instance: inst,
+    client,
+    hasD1: Boolean(inst.d1DatabaseId),
+    hasR2: Boolean(inst.r2Bucket),
+  };
+}
+
+function sqlInPlaceholders(ids) {
+  return ids.map(() => '?').join(', ');
+}
+
+async function inspectTrackDeleteImpact(cf, rawIds = []) {
+  const allIds = [...new Set(rawIds.map((x) => String(x || '').trim()).filter((id) => TRACK_ID_SAFE.test(id)))];
+  const counts = { playlistItems: 0, playRecords: 0, checkpoints: 0, lyrics: 0, audioFiles: 0, lyricFiles: 0 };
+  if (!allIds.length || !cf.hasD1 || !cf.client) {
+    return { d1Available: cf.hasD1, r2Available: cf.hasR2, counts };
+  }
+  const dbId = cf.instance.d1DatabaseId;
+  const num = (r, key = 'c') => Number(r?.[0]?.results?.[0]?.[key] || 0);
+  // Cloudflare D1 caps bound variables at 100 per query; checkpoint binds ids twice -> max 45 per chunk.
+  for (let i = 0; i < allIds.length; i += 45) {
+    const ids = allIds.slice(i, i + 45);
+    const ph = sqlInPlaceholders(ids);
+    const [plRes, evRes, tpRes, histRes, cpRes, lyrRes, trkRes] = await Promise.all([
+      cf.client.queryD1(dbId, `SELECT COUNT(*) AS c FROM member_playlist_items WHERE track_id IN (${ph})`, ids),
+      cf.client.queryD1(dbId, `SELECT COUNT(*) AS c FROM member_play_events WHERE track_id IN (${ph})`, ids),
+      cf.client.queryD1(dbId, `SELECT COUNT(*) AS c FROM member_track_plays WHERE track_id IN (${ph})`, ids),
+      cf.client.queryD1(dbId, `SELECT COUNT(*) AS c FROM member_history WHERE kind = 'track' AND item_id IN (${ph})`, ids),
+      cf.client.queryD1(
+        dbId,
+        `SELECT COUNT(*) AS c FROM member_playback_checkpoint WHERE track_id IN (${ph}) OR EXISTS (SELECT 1 FROM json_each(queue_track_ids_json) WHERE value IN (${ph}))`,
+        [...ids, ...ids],
+      ),
+      cf.client.queryD1(dbId, `SELECT COUNT(*) AS c, SUM(CASE WHEN r2_key IS NOT NULL AND r2_key <> '' THEN 1 ELSE 0 END) AS r2c FROM lyric_records WHERE track_id IN (${ph})`, ids),
+      cf.client.queryD1(dbId, `SELECT COUNT(*) AS c FROM tracks WHERE source = 'local' AND id IN (${ph}) AND media_ref IS NOT NULL AND media_ref <> ''`, ids),
+    ]);
+    counts.playlistItems += num(plRes);
+    counts.playRecords += num(evRes) + num(tpRes) + num(histRes);
+    counts.checkpoints += num(cpRes);
+    counts.lyrics += num(lyrRes, 'c');
+    counts.lyricFiles += num(lyrRes, 'r2c');
+    counts.audioFiles += num(trkRes);
+  }
+  return { d1Available: true, r2Available: cf.hasR2, counts };
+}
+
+function normalizeR2KeyFromRef(ref, prefix) {
+  const raw = String(ref || '').trim();
+  if (!raw || /^https?:\/\//iu.test(raw)) return '';
+  if (raw.startsWith('/media/')) return `${prefix}/${raw.slice('/media/'.length)}`.replace(/\/+/gu, '/');
+  if (raw.startsWith(`${prefix}/`)) return raw;
+  return `${prefix}/${raw.replace(/^\/+/u, '')}`.replace(/\/+/gu, '/');
+}
+
+async function forceClearLocalTrackReferences(cf, trackId) {
+  if (!TRACK_ID_SAFE.test(trackId)) throw new Error('无效的曲目 ID。');
+  if (!cf.hasD1 || !cf.client) throw new Error('强制清理引用需要先在设置中关联 Cloudflare D1。');
+  const dbId = cf.instance.d1DatabaseId;
+  const prefix = String(cf.instance.r2Prefix || 'media').replace(/^\/+|\/+$/gu, '');
+
+  // Collect R2 keys before deleting D1 rows
+  const [trkRes, lyrRes, cpRes] = await Promise.all([
+    cf.client.queryD1(dbId, "SELECT media_ref FROM tracks WHERE id = ? AND source = 'local' LIMIT 1", [trackId]),
+    cf.client.queryD1(dbId, 'SELECT r2_key FROM lyric_records WHERE track_id = ?', [trackId]),
+    cf.client.queryD1(
+      dbId,
+      'SELECT account_id, track_id, queue_track_ids_json, queue_index FROM member_playback_checkpoint WHERE track_id = ? OR EXISTS (SELECT 1 FROM json_each(queue_track_ids_json) WHERE value = ?)',
+      [trackId, trackId],
+    ),
+  ]);
+  const mediaRef = trkRes?.[0]?.results?.[0]?.media_ref || '';
+  const lyricKeys = (lyrRes?.[0]?.results || []).map((r) => String(r.r2_key || '').trim()).filter(Boolean);
+
+  // Clear checkpoints safely (track_id is NOT NULL in schema)
+  for (const cp of (cpRes?.[0]?.results || [])) {
+    if (cp.track_id === trackId) {
+      await cf.client.queryD1(dbId, 'DELETE FROM member_playback_checkpoint WHERE account_id = ?', [cp.account_id]);
+    } else {
+      let queue = [];
+      try { queue = JSON.parse(cp.queue_track_ids_json || '[]'); } catch { queue = []; }
+      const filtered = Array.isArray(queue) ? queue.filter((x) => x !== trackId) : [];
+      const nextIdx = Math.min(Math.max(0, Number(cp.queue_index || 0)), Math.max(0, filtered.length - 1));
+      await cf.client.queryD1(
+        dbId,
+        'UPDATE member_playback_checkpoint SET queue_track_ids_json = ?, queue_index = ?, revision = revision + 1 WHERE account_id = ?',
+        [JSON.stringify(filtered), nextIdx, cp.account_id],
+      );
+    }
+  }
+
+  // Clear the other 5 reference tables
+  await Promise.all([
+    cf.client.queryD1(dbId, 'DELETE FROM member_playlist_items WHERE track_id = ?', [trackId]),
+    cf.client.queryD1(dbId, 'DELETE FROM member_play_events WHERE track_id = ?', [trackId]),
+    cf.client.queryD1(dbId, 'DELETE FROM member_track_plays WHERE track_id = ?', [trackId]),
+    cf.client.queryD1(dbId, "DELETE FROM member_history WHERE kind = 'track' AND item_id = ?", [trackId]),
+    cf.client.queryD1(dbId, 'DELETE FROM lyric_records WHERE track_id = ?', [trackId]),
+  ]);
+
+  return {
+    audioKey: mediaRef ? normalizeR2KeyFromRef(mediaRef, prefix) : '',
+    lyricKeys,
+  };
+}
+
+async function cleanupDeletedTrackR2Objects(cf, { audioKey, lyricKeys = [] }) {
+  if (!cf.hasR2 || !cf.client) return { r2Deleted: 0 };
+  const dbId = cf.instance.d1DatabaseId;
+  const bucket = cf.instance.r2Bucket;
+  const prefix = String(cf.instance.r2Prefix || 'media').replace(/^\/+|\/+$/gu, '');
+  let r2Deleted = 0;
+
+  if (audioKey && audioKey.startsWith(`${prefix}/audio/`)) {
+    // Double-check no other track shares this media_ref
+    const other = cf.hasD1
+      ? await cf.client.queryD1(dbId, 'SELECT COUNT(*) AS c FROM tracks WHERE media_ref = ? OR media_ref = ?', [audioKey, `/media/${audioKey.slice(prefix.length + 1)}`])
+      : null;
+    const stillUsed = Number(other?.[0]?.results?.[0]?.c || 0) > 0;
+    if (!stillUsed) {
+      try {
+        await cf.client.deleteR2Object(bucket, audioKey);
+        r2Deleted += 1;
+      } catch { /* ignore individual R2 failure */ }
+    }
+  }
+  for (const lk of lyricKeys) {
+    if (lk && lk.startsWith(`${prefix}/`)) {
+      try {
+        await cf.client.deleteR2Object(bucket, lk);
+        r2Deleted += 1;
+      } catch { /* ignore individual R2 failure */ }
+    }
+  }
+  return { r2Deleted };
+}
+
+export async function handleCatalogRoutes({ request, response, url, session, store, tasks, fetchImpl = fetch, json, readJson }) {
   const path = url.pathname;
   const method = request.method;
 
   if (path === '/api/catalog/sources' && method === 'GET') {
-    const [sourcesRes, extRes] = await Promise.all([
-      session.remote.listSources().catch(() => ({ sources: [] })),
-      session.remote.listExtensions().catch(() => ({ extensions: [] })),
-    ]);
-    return json(response, 200, { sources: buildSourceList(sourcesRes, extRes) });
+    const force = url.searchParams.get('force') === '1';
+    const sources = await getCachedSources(session, { force });
+    return json(response, 200, { sources });
   }
 
   if (path === '/api/catalog/tracks' && method === 'GET') {
@@ -263,17 +422,17 @@ export async function handleCatalogRoutes({ request, response, url, session, sto
     const offset = Number(url.searchParams.get('offset') || 0);
     const limit = Number(url.searchParams.get('limit') || 50);
     const mergeFilter = url.searchParams.get('merge') || 'all';
+    const compact = url.searchParams.get('compact') === '1';
 
-    const [groupState, sourcesRes, extRes, page] = await Promise.all([
-      session.remote.listArtistGroups(),
-      session.remote.listSources().catch(() => ({ sources: [] })),
-      session.remote.listExtensions().catch(() => ({ extensions: [] })),
+    const [groupState, cachedSources, page] = await Promise.all([
+      compact ? Promise.resolve({ groups: [], revision: 0 }) : session.remote.listArtistGroups(),
+      getCachedSources(session),
       mergeFilter === 'merged'
         ? Promise.resolve({ artists: [], nextOffset: null })
         : session.remote.listArtists({ source, q, offset, limit }),
     ]);
 
-    const knownSourceIds = new Set(buildSourceList(sourcesRes, extRes).map((s) => s.id));
+    const knownSourceIds = new Set(cachedSources.map((s) => s.id));
     const allGroups = (groupState.groups || []).map((g) => normalizeGroupRecord(g, knownSourceIds));
     const groupById = new Map(allGroups.map((g) => [g.id, g]));
     const groupByMemberId = new Map();
@@ -500,6 +659,7 @@ export async function handleCatalogRoutes({ request, response, url, session, sto
       const task = tasks.start({
         instanceId: session.instanceId,
         kind: 'reconcile',
+        lockKey: 'reconcile',
         title: '全量曲库元数据核验与补全',
         total: 0,
       }, async (ctx) => {
@@ -581,8 +741,51 @@ export async function handleCatalogRoutes({ request, response, url, session, sto
   }
 
   if (path === '/api/catalog/tracks/batch-update' && method === 'POST') {
-    const { items = [], patch = {} } = await readJson(request);
+    const { items = [], patch = {}, async: asTask = false } = await readJson(request);
     if (!Array.isArray(items) || !items.length) throw new Error('请至少选择一首曲目。');
+    if (asTask) {
+      const task = tasks.start({
+        instanceId: session.instanceId,
+        kind: 'batch-update',
+        lockKey: 'catalog-write',
+        title: `批量更新曲目（${items.length} 首）`,
+        total: items.length,
+      }, async (ctx) => {
+        let done = 0;
+        let succeeded = 0;
+        let skipped = 0;
+        let failed = 0;
+        for (const item of items) {
+          ctx.signal.throwIfAborted();
+          const label = `${item.title || item.id}${item.artist ? ` - ${item.artist}` : ''}`;
+          ctx.current(label);
+          try {
+            const current = item.updatedAt ? item : await session.remote.getTrack(item.id);
+            const payload = normalizeTrackUpdatePayload(item.id, {
+              ...patch,
+              expectedUpdatedAt: current.updatedAt || item.updatedAt,
+            });
+            const meaningfulKeys = Object.keys(payload).filter((k) => k !== 'expectedUpdatedAt');
+            if (!meaningfulKeys.length) {
+              skipped += 1;
+              ctx.log(`- 跳过 ${label}（无有效变更）`);
+            } else {
+              await session.remote.updateTrack(item.id, payload);
+              succeeded += 1;
+              ctx.log(`✓ 已更新 ${label}`);
+            }
+          } catch (error) {
+            failed += 1;
+            ctx.log(`✕ 失败 ${label}：${error.message}`);
+          }
+          done += 1;
+          ctx.progress({ done, succeeded, skipped, failed });
+        }
+        ctx.log(`批量更新完成：成功 ${succeeded} · 跳过 ${skipped} · 失败 ${failed}`);
+        return { total: items.length, succeeded, skipped, failed };
+      });
+      return json(response, 202, { task });
+    }
     const results = [];
     let skipped = 0;
     for (const item of items) {
@@ -613,14 +816,78 @@ export async function handleCatalogRoutes({ request, response, url, session, sto
     });
   }
 
+  if (path === '/api/catalog/tracks/delete-preview' && method === 'POST') {
+    const { ids = [] } = await readJson(request);
+    const cf = await resolveCfD1R2(session, store, fetchImpl).catch(() => ({ hasD1: false, hasR2: false, client: null }));
+    const impact = await inspectTrackDeleteImpact(cf, ids);
+    return json(response, 200, impact);
+  }
+
   if (path === '/api/catalog/tracks/batch-delete' && method === 'POST') {
-    const { items = [] } = await readJson(request);
+    const { items = [], async: asTask = false, force = false, deleteR2 = false } = await readJson(request);
     if (!Array.isArray(items) || !items.length) throw new Error('请至少选择一首曲目。');
+    const cf = (force || deleteR2) ? await resolveCfD1R2(session, store, fetchImpl) : { hasD1: false, hasR2: false, client: null };
+    if (force && !cf.hasD1) throw new Error('强制清理关联引用需要先在设置中关联 Cloudflare D1。');
+    if (deleteR2 && !cf.hasR2) throw new Error('同步删除 R2 文件需要先在设置中关联 Cloudflare R2。');
+
+    const runDeleteOne = async (item) => {
+      const isLocal = !item.source || item.source === 'local';
+      let r2Refs = { audioKey: '', lyricKeys: [] };
+      if (force && isLocal) {
+        r2Refs = await forceClearLocalTrackReferences(cf, item.id);
+      } else if (deleteR2 && isLocal && cf.hasD1 && cf.client) {
+        const prefix = String(cf.instance.r2Prefix || 'media').replace(/^\/+|\/+$/gu, '');
+        const trkRes = await cf.client.queryD1(cf.instance.d1DatabaseId, "SELECT media_ref FROM tracks WHERE id = ? AND source = 'local' LIMIT 1", [item.id]);
+        const mediaRef = trkRes?.[0]?.results?.[0]?.media_ref || '';
+        if (mediaRef) r2Refs.audioKey = normalizeR2KeyFromRef(mediaRef, prefix);
+      }
+      const current = item.updatedAt ? item : await session.remote.getTrack(item.id);
+      await session.remote.deleteTrack(item.id, { expectedUpdatedAt: current.updatedAt || item.updatedAt });
+      let r2Deleted = 0;
+      if (deleteR2 && isLocal) {
+        const cleaned = await cleanupDeletedTrackR2Objects(cf, r2Refs);
+        r2Deleted = cleaned.r2Deleted;
+      }
+      return { r2Deleted };
+    };
+
+    if (asTask) {
+      const task = tasks.start({
+        instanceId: session.instanceId,
+        kind: 'batch-delete',
+        lockKey: 'catalog-write',
+        title: `${force ? '强制' : ''}批量删除 / 移出曲目（${items.length} 首）`,
+        total: items.length,
+      }, async (ctx) => {
+        let done = 0;
+        let succeeded = 0;
+        let failed = 0;
+        let r2Total = 0;
+        for (const item of items) {
+          ctx.signal.throwIfAborted();
+          const label = `${item.title || item.id}${item.artist ? ` - ${item.artist}` : ''}`;
+          ctx.current(label);
+          try {
+            const { r2Deleted } = await runDeleteOne(item);
+            succeeded += 1;
+            r2Total += r2Deleted;
+            ctx.log(`✓ 已删除/移出 ${label}${r2Deleted ? `（已删 R2 文件 ${r2Deleted} 个）` : ''}`);
+          } catch (error) {
+            failed += 1;
+            ctx.log(`✕ 失败 ${label}：${error.message}`);
+          }
+          done += 1;
+          ctx.progress({ done, succeeded, failed });
+        }
+        ctx.log(`批量删除完成：成功 ${succeeded} · 失败 ${failed}${r2Total ? ` · 已清理 R2 文件 ${r2Total} 个` : ''}`);
+        return { total: items.length, succeeded, failed, r2Deleted: r2Total };
+      });
+      return json(response, 202, { task });
+    }
     const results = [];
     for (const item of items) {
       try {
-        const current = item.updatedAt ? item : await session.remote.getTrack(item.id);
-        await session.remote.deleteTrack(item.id, { expectedUpdatedAt: current.updatedAt || item.updatedAt });
+        await runDeleteOne(item);
         results.push({ id: item.id, ok: true });
       } catch (error) {
         results.push({ id: item.id, ok: false, error: error.message });
@@ -645,7 +912,25 @@ export async function handleCatalogRoutes({ request, response, url, session, sto
     }
     if (method === 'DELETE') {
       const body = await readJson(request);
-      return json(response, 200, await session.remote.deleteTrack(trackId, body));
+      const force = Boolean(body.force);
+      const deleteR2 = Boolean(body.deleteR2);
+      const cf = (force || deleteR2) ? await resolveCfD1R2(session, store, fetchImpl) : { hasD1: false, hasR2: false, client: null };
+      let r2Refs = { audioKey: '', lyricKeys: [] };
+      if (force) {
+        r2Refs = await forceClearLocalTrackReferences(cf, trackId);
+      } else if (deleteR2 && cf.hasD1 && cf.client) {
+        const prefix = String(cf.instance.r2Prefix || 'media').replace(/^\/+|\/+$/gu, '');
+        const trkRes = await cf.client.queryD1(cf.instance.d1DatabaseId, "SELECT media_ref FROM tracks WHERE id = ? AND source = 'local' LIMIT 1", [trackId]);
+        const mediaRef = trkRes?.[0]?.results?.[0]?.media_ref || '';
+        if (mediaRef) r2Refs.audioKey = normalizeR2KeyFromRef(mediaRef, prefix);
+      }
+      const res = await session.remote.deleteTrack(trackId, { expectedUpdatedAt: body.expectedUpdatedAt });
+      let r2Deleted = 0;
+      if (deleteR2 && cf.hasR2) {
+        const cleaned = await cleanupDeletedTrackR2Objects(cf, r2Refs);
+        r2Deleted = cleaned.r2Deleted;
+      }
+      return json(response, 200, { ...res, r2Deleted });
     }
   }
 
@@ -801,6 +1086,7 @@ export async function handleCatalogRoutes({ request, response, url, session, sto
     const task = tasks.start({
       instanceId: session.instanceId,
       kind: 'ingest',
+      lockKey: 'local-ingest',
       title: `批量入库（${items.length} 首）`,
       total: items.length,
     }, async (ctx) => {
@@ -920,6 +1206,7 @@ export async function handleCatalogRoutes({ request, response, url, session, sto
     const task = tasks.start({
       instanceId: session.instanceId,
       kind: 'loudness-backfill',
+      lockKey: 'loudness-backfill',
       title: '存量曲目响度补算',
       total: 0,
     }, async (ctx) => {

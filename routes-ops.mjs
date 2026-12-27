@@ -931,7 +931,7 @@ export async function handleOpsRoutes({
   }
 
   if (path === '/api/ops/audit/delete-orphans' && method === 'POST') {
-    const { keys = [], instanceId = '' } = await readJson(request);
+    const { keys = [], instanceId = '', async: asTask = false } = await readJson(request);
     if (!Array.isArray(keys) || !keys.length) throw new Error('请选择要清理的孤儿对象。');
     const { instance, client } = await resolveCloudflare({
       request, url, session, store, fetchImpl, bodyInstanceId: instanceId,
@@ -940,6 +940,49 @@ export async function handleOpsRoutes({
       throw new Error('缺少 D1 或 R2 配置，为防止误删已中止清理。');
     }
     const prefix = String(instance.r2Prefix || 'media').replace(/^\/+|\/+$/gu, '');
+    if (asTask) {
+      const task = tasks.start({
+        instanceId: instance.id,
+        kind: 'r2-clean-orphans',
+        lockKey: 'r2-clean',
+        title: `清理 R2 孤儿文件（${keys.length} 个）`,
+        total: keys.length,
+      }, async (ctx) => {
+        ctx.current('复核数据库引用…');
+        ctx.log('正在重新核对 D1 数据库媒体引用，防止误删…');
+        const { referenced } = await collectReferencedMediaKeys(client, instance.d1DatabaseId, prefix);
+        let done = 0;
+        let deleted = 0;
+        let skipped = 0;
+        let failed = 0;
+        for (const key of keys) {
+          ctx.signal.throwIfAborted();
+          const k = String(key);
+          ctx.current(k);
+          if (!k.startsWith(`${prefix}/audio/`) && !k.startsWith(`${prefix}/cover/`) && !k.startsWith(`${prefix}/artist-photos/`)) {
+            skipped += 1;
+            ctx.log(`- 跳过 ${k}：路径不在允许清理的媒体前缀内`);
+          } else if (referenced.has(k)) {
+            skipped += 1;
+            ctx.log(`- 拦截 ${k}：该对象当前仍被数据库引用`);
+          } else {
+            try {
+              await client.deleteR2Object(instance.r2Bucket, k);
+              deleted += 1;
+              ctx.log(`✓ 已删除 ${k}`);
+            } catch (error) {
+              failed += 1;
+              ctx.log(`✕ 删除失败 ${k}：${error.message}`);
+            }
+          }
+          done += 1;
+          ctx.progress({ done, succeeded: deleted, skipped, failed });
+        }
+        ctx.log(`R2 孤儿清理完成：已删 ${deleted} · 拦截/跳过 ${skipped} · 失败 ${failed}`);
+        return { deleted, skipped, failed };
+      });
+      return json(response, 202, { task });
+    }
     const { referenced } = await collectReferencedMediaKeys(client, instance.d1DatabaseId, prefix);
     let deleted = 0;
     const errors = [];

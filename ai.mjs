@@ -1,20 +1,113 @@
 const ALLOWED_LANGS = new Set(['zh', 'en', 'ja', 'ko', 'instrumental', 'other']);
 
+export const AI_PROTOCOLS = Object.freeze({
+  chat_completions: 'Chat Completions',
+  responses: 'Responses',
+  anthropic_messages: 'Anthropic Messages',
+  gemini_native: 'Gemini Native',
+  ollama: 'Ollama Local',
+});
+
+export const AI_SOURCES = Object.freeze({
+  deepseek: { name: 'DeepSeek', protocol: 'chat_completions', baseUrl: 'https://api.deepseek.com' },
+  openai: { name: 'OpenAI', protocol: 'responses', baseUrl: 'https://api.openai.com/v1' },
+  anthropic: { name: 'Anthropic', protocol: 'anthropic_messages', baseUrl: 'https://api.anthropic.com/v1' },
+  gemini: { name: 'Gemini', protocol: 'gemini_native', baseUrl: 'https://generativelanguage.googleapis.com/v1beta' },
+  ollama: { name: 'Ollama (Local)', protocol: 'ollama', baseUrl: 'http://127.0.0.1:11434' },
+  custom: { name: 'Custom', protocol: 'chat_completions', baseUrl: '' },
+});
+
+const PROTOCOL_ADDRESSES = Object.freeze({
+  deepseek: {
+    chat_completions: 'https://api.deepseek.com',
+    responses: 'https://api.deepseek.com',
+    anthropic_messages: 'https://api.deepseek.com/anthropic/v1',
+  },
+  openai: {
+    chat_completions: 'https://api.openai.com/v1',
+    responses: 'https://api.openai.com/v1',
+  },
+  anthropic: {
+    anthropic_messages: 'https://api.anthropic.com/v1',
+  },
+  gemini: {
+    gemini_native: 'https://generativelanguage.googleapis.com/v1beta',
+    chat_completions: 'https://generativelanguage.googleapis.com/v1beta/openai',
+  },
+  ollama: {
+    ollama: 'http://127.0.0.1:11434',
+    chat_completions: 'http://127.0.0.1:11434/v1',
+  },
+});
+
 export const DEFAULT_AI_CONFIG = Object.freeze({
   provider: 'openai',
-  baseUrl: 'https://api.openai.com/v1',
-  model: 'gpt-4o-mini',
+  kind: 'deepseek',
+  protocol: 'chat_completions',
+  baseUrl: 'https://api.deepseek.com',
+  model: '',
+  translationThinking: false,
+  translationThinkingEffort: 'medium',
   savedApiKey: false,
+  activePlanId: null,
+  plans: [],
 });
 
 function trimTrailingSlash(url) {
   return String(url || '').trim().replace(/\/+$/u, '');
 }
 
-function defaultBaseUrl(provider) {
-  if (provider === 'gemini') return 'https://generativelanguage.googleapis.com/v1beta';
-  if (provider === 'ollama') return 'http://127.0.0.1:11434';
-  return 'https://api.openai.com/v1';
+export function effectiveAiBaseUrl(kind = 'custom', baseUrl = '', protocol = '') {
+  const trimmed = trimTrailingSlash(baseUrl);
+  if (trimmed) return trimmed;
+  const resolvedProtocol = protocol || AI_SOURCES[kind]?.protocol || 'chat_completions';
+  return trimTrailingSlash(PROTOCOL_ADDRESSES[kind]?.[resolvedProtocol] || AI_SOURCES[kind]?.baseUrl || '');
+}
+
+export function resolveAiEndpointMeta(config = {}) {
+  let kind = String(config?.kind || '').trim();
+  let protocol = String(config?.protocol || '').trim();
+  const legacyProvider = String(config?.provider || '').trim();
+
+  if (!kind || !Object.hasOwn(AI_SOURCES, kind)) {
+    if (legacyProvider === 'gemini') kind = 'gemini';
+    else if (legacyProvider === 'ollama') kind = 'ollama';
+    else if (legacyProvider === 'anthropic') kind = 'anthropic';
+    else if (legacyProvider === 'deepseek') kind = 'deepseek';
+    else kind = 'openai';
+  }
+  if (!protocol || !Object.hasOwn(AI_PROTOCOLS, protocol)) {
+    if (legacyProvider === 'gemini' || kind === 'gemini') protocol = 'gemini_native';
+    else if (legacyProvider === 'ollama' || kind === 'ollama') protocol = 'ollama';
+    else if (kind === 'anthropic') protocol = 'anthropic_messages';
+    else protocol = 'chat_completions';
+  }
+  const baseUrl = effectiveAiBaseUrl(kind, config?.baseUrl || '', protocol);
+  return { kind, protocol, baseUrl };
+}
+
+export function stripThinkTags(raw) {
+  return String(raw || '')
+    .replace(/<think>[\s\S]*?<\/think>/giu, '')
+    .replace(/^<think>[\s\S]*$/iu, '')
+    .trim();
+}
+
+function isFixedTempReasoningModel(model) {
+  const m = String(model || '').toLowerCase();
+  return /^(o\d|gpt-[5-9])([-./]|$)/u.test(m) || /deepseek-reasoner/u.test(m);
+}
+
+function thinkingBudgetFromEffort(effort) {
+  if (effort === 'high') return 8192;
+  if (effort === 'low') return 1024;
+  return 4096;
+}
+
+function textBlocks(parts, type) {
+  return Array.isArray(parts)
+    ? parts.filter((part) => part?.type === type).map((part) => (typeof part.text === 'string' ? part.text : '')).join('')
+    : '';
 }
 
 export async function callLocalAi({
@@ -23,38 +116,77 @@ export async function callLocalAi({
   systemPrompt = '',
   userPrompt,
   temperature = 0.1,
+  thinking = false,
+  thinkingEffort = 'medium',
+  onMeta,
   fetchImpl = fetch,
   signal,
 }) {
-  const provider = config?.provider || 'openai';
+  const { kind, protocol, baseUrl } = resolveAiEndpointMeta(config);
   const model = String(config?.model || '').trim();
-  const baseUrl = trimTrailingSlash(config?.baseUrl || defaultBaseUrl(provider));
-  if (!model) throw new Error('请先在设置 → AI 服务中填写模型名称。');
-  if (provider !== 'ollama' && !apiKey) {
-    throw new Error('请先在设置 → AI 服务中配置 API Key。');
+  const effort = ['low', 'medium', 'high'].includes(thinkingEffort) ? thinkingEffort : 'medium';
+  const startedAt = Date.now();
+  const emitMeta = (extra = {}) => {
+    onMeta?.({
+      elapsedMs: Date.now() - startedAt,
+      model,
+      kind,
+      protocol,
+      thinkingRequested: Boolean(thinking),
+      thinkingEffort: effort,
+      usedReasoning: false,
+      reasoningTokens: null,
+      ...extra,
+    });
+  };
+
+  if (!model) throw new Error('请先在设置 → 本机 AI 服务中配置并选择模型。');
+  if (!baseUrl) throw new Error('请先在设置 → 本机 AI 服务中填写服务地址。');
+  if (protocol !== 'ollama' && kind !== 'ollama' && !apiKey) {
+    throw new Error('请先在设置 → 本机 AI 服务中配置 API Key。');
   }
 
-  if (provider === 'gemini') {
-    const endpoint = `${baseUrl}/models/${encodeURIComponent(model)}:generateContent?key=${encodeURIComponent(apiKey)}`;
+  if (protocol === 'gemini_native') {
+    const endpoint = `${baseUrl}/models/${encodeURIComponent(model)}:generateContent`;
+    const generationConfig = { temperature };
+    if (thinking) {
+      if (/^gemini-3(?:\.|-)/iu.test(model)) {
+        generationConfig.thinkingConfig = { thinkingLevel: effort };
+      } else {
+        generationConfig.thinkingConfig = { thinkingBudget: thinkingBudgetFromEffort(effort) };
+      }
+    }
     const body = {
       ...(systemPrompt ? { systemInstruction: { parts: [{ text: systemPrompt }] } } : {}),
       contents: [{ role: 'user', parts: [{ text: userPrompt }] }],
-      generationConfig: { temperature },
+      generationConfig,
     };
     const res = await fetchImpl(endpoint, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: {
+        'Content-Type': 'application/json',
+        'x-goog-api-key': apiKey,
+      },
       body: JSON.stringify(body),
       signal,
     });
     const data = await res.json().catch(() => ({}));
     if (!res.ok) throw new Error(data?.error?.message || `Gemini 请求失败（HTTP ${res.status}）`);
-    const text = (data?.candidates?.[0]?.content?.parts || []).map((p) => p.text || '').join('').trim();
+    const parts = Array.isArray(data?.candidates?.[0]?.content?.parts) ? data.candidates[0].content.parts : [];
+    const hasThoughtPart = parts.some((p) => Boolean(p?.thought));
+    const thoughtTokens = Number.isFinite(Number(data?.usageMetadata?.thoughtsTokenCount))
+      ? Number(data.usageMetadata.thoughtsTokenCount)
+      : null;
+    const text = stripThinkTags(parts.filter((p) => !p?.thought).map((p) => p.text || '').join(''));
     if (!text) throw new Error('Gemini 返回内容为空。');
+    emitMeta({
+      usedReasoning: hasThoughtPart || (thoughtTokens !== null && thoughtTokens > 0),
+      reasoningTokens: thoughtTokens,
+    });
     return text;
   }
 
-  if (provider === 'ollama') {
+  if (protocol === 'ollama') {
     const endpoint = `${baseUrl}/api/chat`;
     const messages = [];
     if (systemPrompt) messages.push({ role: 'system', content: systemPrompt });
@@ -62,39 +194,188 @@ export async function callLocalAi({
     const res = await fetchImpl(endpoint, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ model, messages, stream: false, options: { temperature } }),
+      body: JSON.stringify({
+        model,
+        messages,
+        stream: false,
+        think: Boolean(thinking),
+        options: { temperature },
+      }),
       signal,
     });
     const data = await res.json().catch(() => ({}));
     if (!res.ok) throw new Error(data?.error || `Ollama 请求失败（HTTP ${res.status}）`);
-    const text = String(data?.message?.content || '').trim();
+    const rawContent = String(data?.message?.content || '');
+    const usedReasoning = Boolean(data?.message?.thinking) || /<think>/iu.test(rawContent);
+    const text = stripThinkTags(rawContent);
     if (!text) throw new Error('Ollama 返回内容为空。');
+    emitMeta({ usedReasoning, reasoningTokens: null });
     return text;
   }
 
-  // OpenAI-compatible (OpenAI, DeepSeek, SiliconFlow, OpenRouter, vLLM, etc.)
+  if (protocol === 'anthropic_messages') {
+    const endpoint = baseUrl.endsWith('/messages') ? baseUrl : `${baseUrl}/messages`;
+    const budget = thinkingBudgetFromEffort(effort);
+    const maxTokens = thinking ? Math.max(4096, budget + 4096) : 4096;
+    const payload = {
+      model,
+      max_tokens: maxTokens,
+      stream: false,
+      ...(systemPrompt ? { system: systemPrompt } : {}),
+      messages: [{ role: 'user', content: userPrompt }],
+    };
+    if (thinking) {
+      payload.thinking = { type: 'enabled', budget_tokens: budget };
+    } else {
+      payload.temperature = temperature;
+    }
+    const res = await fetchImpl(endpoint, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'x-api-key': apiKey,
+        'anthropic-version': '2023-06-01',
+      },
+      body: JSON.stringify(payload),
+      signal,
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(data?.error?.message || `Anthropic 请求失败（HTTP ${res.status}）`);
+    const usedReasoning = Array.isArray(data?.content) && data.content.some((b) => b?.type === 'thinking');
+    const text = stripThinkTags(textBlocks(data?.content, 'text'));
+    if (!text) throw new Error('Anthropic 返回内容为空。');
+    emitMeta({ usedReasoning, reasoningTokens: null });
+    return text;
+  }
+
+  if (protocol === 'responses') {
+    const endpoint = baseUrl.endsWith('/responses') ? baseUrl : `${baseUrl}/responses`;
+    const input = [];
+    if (systemPrompt) input.push({ role: 'system', content: systemPrompt });
+    input.push({ role: 'user', content: userPrompt });
+    const payload = {
+      model,
+      input,
+      stream: false,
+      store: false,
+      ...(!isFixedTempReasoningModel(model) ? { temperature } : {}),
+      ...(thinking ? { reasoning: { effort } } : {}),
+    };
+    const res = await fetchImpl(endpoint, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        ...(apiKey ? { Authorization: `Bearer ${apiKey}` } : {}),
+      },
+      body: JSON.stringify(payload),
+      signal,
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(data?.error?.message || `Responses 请求失败（HTTP ${res.status}）`);
+    const outputText = typeof data?.output_text === 'string' && data.output_text
+      ? data.output_text
+      : (Array.isArray(data?.output)
+        ? data.output.filter((item) => item?.type === 'message').map((item) => textBlocks(item.content, 'output_text')).join('')
+        : '');
+    const reasoningTokensRaw = data?.usage?.output_tokens_details?.reasoning_tokens ?? data?.usage?.reasoning_tokens;
+    const reasoningTokens = Number.isFinite(Number(reasoningTokensRaw)) ? Number(reasoningTokensRaw) : null;
+    const hasReasoningItem = Array.isArray(data?.output) && data.output.some((item) => item?.type === 'reasoning');
+    const text = stripThinkTags(outputText);
+    if (!text) throw new Error('AI 返回内容为空。');
+    emitMeta({
+      usedReasoning: hasReasoningItem || (reasoningTokens !== null && reasoningTokens > 0),
+      reasoningTokens,
+    });
+    return text;
+  }
+
+  // chat_completions (OpenAI, DeepSeek, SiliconFlow, OpenRouter, vLLM, etc.)
   const endpoint = baseUrl.endsWith('/chat/completions') ? baseUrl : `${baseUrl}/chat/completions`;
   const messages = [];
   if (systemPrompt) messages.push({ role: 'system', content: systemPrompt });
   messages.push({ role: 'user', content: userPrompt });
+  const payload = { model, messages, stream: false };
+  if (!isFixedTempReasoningModel(model)) {
+    payload.temperature = temperature;
+  }
+  if (thinking) {
+    if (kind === 'deepseek') payload.thinking = { type: 'enabled' };
+    else payload.reasoning_effort = effort;
+  }
   const res = await fetchImpl(endpoint, {
     method: 'POST',
     headers: {
       'Content-Type': 'application/json',
-      Authorization: `Bearer ${apiKey}`,
+      ...(apiKey ? { Authorization: `Bearer ${apiKey}` } : {}),
     },
-    body: JSON.stringify({ model, messages, temperature }),
+    body: JSON.stringify(payload),
     signal,
   });
   const data = await res.json().catch(() => ({}));
   if (!res.ok) throw new Error(data?.error?.message || `AI 请求失败（HTTP ${res.status}）`);
-  const text = String(data?.choices?.[0]?.message?.content || '').trim();
+  const msg = data?.choices?.[0]?.message || {};
+  const rawContent = String(msg.content || '');
+  const reasoningTokensRaw = data?.usage?.completion_tokens_details?.reasoning_tokens ?? data?.usage?.reasoning_tokens;
+  const reasoningTokens = Number.isFinite(Number(reasoningTokensRaw)) ? Number(reasoningTokensRaw) : null;
+  const usedReasoning = Boolean(msg.reasoning_content || msg.reasoning)
+    || /<think>/iu.test(rawContent)
+    || (reasoningTokens !== null && reasoningTokens > 0);
+  const text = stripThinkTags(rawContent);
   if (!text) throw new Error('AI 返回内容为空。');
+  emitMeta({ usedReasoning, reasoningTokens });
   return text;
 }
 
+export async function fetchLocalAiModels({ config, apiKey = '', fetchImpl = fetch, signal }) {
+  const { kind, protocol, baseUrl } = resolveAiEndpointMeta(config);
+  if (!baseUrl) throw new Error('请先填写服务地址（Base URL）。');
+  if (protocol !== 'ollama' && kind !== 'ollama' && !apiKey) {
+    throw new Error('请先填写 API Key 再获取模型列表。');
+  }
+
+  if (protocol === 'ollama') {
+    const res = await fetchImpl(`${baseUrl}/api/tags`, { method: 'GET', signal });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(data?.error || `获取 Ollama 模型列表失败（HTTP ${res.status}）`);
+    const models = (Array.isArray(data?.models) ? data.models : [])
+      .map((m) => String(m?.name || '').trim())
+      .filter(Boolean);
+    return { models: [...new Set(models)].slice(0, 500), hasMore: false };
+  }
+
+  const headers = {
+    Accept: 'application/json',
+    ...(protocol === 'gemini_native'
+      ? { 'x-goog-api-key': apiKey }
+      : protocol === 'anthropic_messages'
+        ? { 'x-api-key': apiKey, 'anthropic-version': '2023-06-01' }
+        : (apiKey ? { Authorization: `Bearer ${apiKey}` } : {})),
+  };
+  const res = await fetchImpl(`${baseUrl}/models`, { method: 'GET', headers, signal });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(data?.error?.message || data?.error || `获取模型列表失败（HTTP ${res.status}）`);
+
+  const rawItems = protocol === 'gemini_native' ? data?.models : data?.data;
+  if (!Array.isArray(rawItems)) throw new Error('上游未返回标准的模型列表，可手动填写模型 ID。');
+  const set = new Set();
+  for (const item of rawItems) {
+    const id = protocol === 'gemini_native' && typeof item?.name === 'string'
+      ? item.name.replace(/^models\//u, '')
+      : item?.id;
+    if (typeof id === 'string' && id.trim() && id.length <= 160 && (!apiKey || !id.includes(apiKey))) {
+      set.add(id.trim());
+    }
+    if (set.size >= 501) break;
+  }
+  const models = [...set].slice(0, 500).sort((a, b) => a.localeCompare(b));
+  return {
+    models,
+    hasMore: set.size > 500 || Boolean(data?.nextPageToken || data?.has_more),
+  };
+}
+
 function extractJsonBlock(text) {
-  const cleaned = String(text || '')
+  const cleaned = stripThinkTags(text)
     .replace(/^```(?:json)?\s*/iu, '')
     .replace(/\s*```$/u, '')
     .trim();
@@ -116,6 +397,7 @@ export async function testLocalAiConnection({ config, apiKey, fetchImpl = fetch,
     systemPrompt: 'Reply with OK only.',
     userPrompt: 'Ping',
     temperature: 0,
+    thinking: false,
     fetchImpl,
     signal,
   });
@@ -145,6 +427,7 @@ export async function classifyTrackLanguages({ config, apiKey, items, fetchImpl 
       systemPrompt,
       userPrompt: JSON.stringify(batch),
       temperature: 0.1,
+      thinking: false,
       fetchImpl,
       signal,
     });
@@ -166,24 +449,76 @@ export async function classifyTrackLanguages({ config, apiKey, items, fetchImpl 
   return results;
 }
 
+const TARGET_LANG_NAMES = Object.freeze({
+  zh: '简体中文',
+  'zh-CN': '简体中文',
+  'zh-Hans': '简体中文',
+  'zh-Hant': '繁體中文',
+  'zh-TW': '繁體中文',
+  yue: '粵語',
+  en: 'English',
+  ja: '日本語',
+  ko: '한국어',
+  fr: 'Français',
+  de: 'Deutsch',
+  es: 'Español',
+  it: 'Italiano',
+  pt: 'Português',
+  ru: 'Русский',
+  sv: 'Svenska',
+  th: 'ไทย',
+  vi: 'Tiếng Việt',
+});
+
+export function targetLanguageMatchesSource(sourceLanguage, targetLanguage) {
+  const src = String(sourceLanguage || '').trim().toLowerCase();
+  const tgt = String(targetLanguage || 'zh').trim().toLowerCase();
+  if (!src || !tgt) return false;
+  if (src === tgt) return true;
+  if ((src === 'zh' || src === 'yue') && tgt.startsWith('zh')) return true;
+  return src === tgt.split('-')[0];
+}
+
 export async function translateLyricLinesLocal({
   config,
   apiKey,
   lines,
-  targetLanguage = 'zh-CN',
+  targetLanguage = 'zh',
+  trackTitle = '',
+  trackArtist = '',
+  sourceLanguage = '',
+  thinking,
+  thinkingEffort,
+  onMeta,
   fetchImpl = fetch,
   signal,
 }) {
   if (!Array.isArray(lines) || !lines.length) return [];
+  const useThinking = thinking !== undefined ? Boolean(thinking) : Boolean(config?.translationThinking);
+  const effort = thinkingEffort || config?.translationThinkingEffort || 'medium';
   const payload = lines.map((line, i) => ({ i, text: String(line.text || '').trim() }));
+  const targetName = TARGET_LANG_NAMES[targetLanguage] || targetLanguage;
+  const metaParts = [
+    trackTitle ? `歌名：${trackTitle}` : '',
+    trackArtist ? `歌手：${trackArtist}` : '',
+    sourceLanguage ? `原曲语种：${sourceLanguage}` : '',
+  ].filter(Boolean);
   const systemPrompt = [
-    `你是专业歌词翻译助手。请将输入 JSON 数组中的每行歌词翻译为自然流畅的 ${targetLanguage === 'zh-CN' ? '简体中文' : targetLanguage}。`,
-    '保持行数与索引 i 一一对应；本身已是中文或纯拟声/空行的可保留原文或留空字符串。',
-    '严格输出 JSON 数组：[{"i":0,"tlyric":"译文"}]，不要输出任何额外说明。',
+    `你是专业歌词翻译助手。请结合整首歌的语境、情绪、人称与意象，将输入 JSON 数组中的每行歌词翻译为自然、优美、忠实原意的 ${targetName}（${targetLanguage}）。`,
+    ...(metaParts.length ? [`当前曲目信息：${metaParts.join(' · ')}`] : []),
+    '严格规则：',
+    '1. 保持索引 i 与输入一一对应，全曲人称、语气和专有名词前后统一；',
+    '2. 跳过制作人员/元数据行（如作词、作曲、编曲、制作人、Lyricist、Composer、Arranged by、出品等）、纯拟声词/空行或本身已是目标语言的歌词，这些行返回空字符串 ""；',
+    '3. 禁止偷懒将非目标语言的原文原样照抄作为译文，必须真正翻译；',
+    '4. 严格只输出 JSON 数组：[{"i":0,"tlyric":"译文"}]，不要输出任何额外说明或 markdown。',
   ].join('\n');
 
   const out = lines.map((l) => ({ ...l }));
-  const batchSize = 40;
+  const startedAt = Date.now();
+  let usedReasoning = false;
+  let reasoningTokens = 0;
+  let sawTokenCount = false;
+  const batchSize = 120;
   for (let start = 0; start < payload.length; start += batchSize) {
     const chunk = payload.slice(start, start + batchSize);
     const raw = await callLocalAi({
@@ -191,7 +526,16 @@ export async function translateLyricLinesLocal({
       apiKey,
       systemPrompt,
       userPrompt: JSON.stringify(chunk),
-      temperature: 0.2,
+      temperature: 0.25,
+      thinking: useThinking,
+      thinkingEffort: effort,
+      onMeta: (m) => {
+        if (m.usedReasoning) usedReasoning = true;
+        if (typeof m.reasoningTokens === 'number') {
+          reasoningTokens += m.reasoningTokens;
+          sawTokenCount = true;
+        }
+      },
       fetchImpl,
       signal,
     });
@@ -205,5 +549,13 @@ export async function translateLyricLinesLocal({
       }
     }
   }
+  onMeta?.({
+    elapsedMs: Date.now() - startedAt,
+    targetLanguage,
+    thinkingRequested: useThinking,
+    thinkingEffort: effort,
+    usedReasoning,
+    reasoningTokens: sawTokenCount ? reasoningTokens : null,
+  });
   return out;
 }

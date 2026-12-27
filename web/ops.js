@@ -1,4 +1,4 @@
-import { api, apiUpload, confirmDialog, esc, formatBytes, formatDateTime, instanceStateLabel, sourceBadgeHtml, taskStatusMeta, toast } from './api.js';
+import { api, apiUpload, confirmDialog, esc, formatBytes, formatDateTime, instanceStateLabel, sourceBadgeHtml, taskStatusMeta, toast, withBusy } from './api.js';
 import { L } from './i18n.js';
 
 export function createOpsController(app) {
@@ -691,7 +691,7 @@ export function createOpsController(app) {
       const eid = btn.dataset.eid;
       if (etype === 'track') app.editTrack(eid);
       else if (etype === 'album') app.editAlbum(eid);
-      else if (etype === 'artist') app.editArtist(eid);
+      else if (etype === 'artist' || etype === 'artist_group') app.editArtist(eid);
     }));
     document.getElementById('audit-recover-ext-btn')?.addEventListener('click', async () => {
       try {
@@ -706,7 +706,8 @@ export function createOpsController(app) {
         app.refreshTasks();
       } catch (err) { toast(err.message, 'error'); }
     });
-    document.getElementById('audit-clean-btn')?.addEventListener('click', async () => {
+    document.getElementById('audit-clean-btn')?.addEventListener('click', async (e) => {
+      const btn = e.currentTarget;
       if (!await confirmDialog({
         title: L('清理 R2 孤儿文件', 'Clean Up R2 Orphan Files'),
         message: L(
@@ -715,17 +716,19 @@ export function createOpsController(app) {
         ),
         danger: true,
       })) return;
-      try {
-        const cleaned = await api('/api/ops/audit/delete-orphans', {
-          method: 'POST',
-          body: { keys: res.orphans.map((o) => o.key) },
-        });
-        toast(L(
-          `清理完成：已删 ${cleaned.deleted}，失败 ${cleaned.failed}`,
-          `Cleanup done: ${cleaned.deleted} deleted, ${cleaned.failed} failed`,
-        ));
-        await runStorageAudit();
-      } catch (err) { toast(err.message, 'error'); }
+      await withBusy(btn, async () => {
+        try {
+          await api('/api/ops/audit/delete-orphans', {
+            method: 'POST',
+            body: { keys: res.orphans.map((o) => o.key), async: true },
+          });
+          toast(L(
+            `已启动 R2 孤儿清理任务（${res.orphans.length} 个），可在左下角任务队列查看进度与日志。`,
+            `R2 orphan cleanup started (${res.orphans.length} files). Check Task Queue for progress.`,
+          ), 'success');
+          app.refreshTasks();
+        } catch (err) { toast(err.message, 'error'); }
+      }, L('提交中…', 'Starting…'));
     });
   }
 

@@ -1,4 +1,5 @@
 import { createHash, randomBytes } from 'node:crypto';
+import { MANAGER_VERSION } from './core.mjs';
 import { createWriteStream } from 'node:fs';
 import { mkdir, readdir, rename, stat, unlink, writeFile } from 'node:fs/promises';
 import { extname, join } from 'node:path';
@@ -705,7 +706,7 @@ export async function uploadDirectToR2(r2, { kind, id, extension, contentType, l
 
 export async function fetchGitHubReleases({ repo = 'arctan303/FlareTune', limit = 10, fetchImpl = fetch } = {}) {
   const response = await fetchImpl(`https://api.github.com/repos/${repo}/releases?per_page=${limit}`, {
-    headers: { Accept: 'application/vnd.github+json', 'User-Agent': 'FlareTune-Manager/1.1.0' },
+    headers: { Accept: 'application/vnd.github+json', 'User-Agent': `FlareTune-Manager/${MANAGER_VERSION}` },
   });
   if (!response.ok) throw new Error(`拉取 GitHub Releases 失败（HTTP ${response.status}）。`);
   const list = await response.json();

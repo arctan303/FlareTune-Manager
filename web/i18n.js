@@ -67,6 +67,7 @@ const STATIC_STRINGS = {
   'nav.catalogGroup': ['曲库', 'Catalog'],
   'nav.catalog': ['曲库管理', 'Catalog'],
   'nav.ingest': ['批量入库', 'Batch Ingest'],
+  'nav.enrich': ['曲库补齐', 'Catalog Enrich'],
   'nav.opsGroup': ['维护', 'Maintenance'],
   'nav.db': ['数据库维护', 'Database'],
   'nav.worker': ['一键升级与版本', 'Upgrade & Versions'],

@@ -413,11 +413,22 @@ export class RemoteInstance {
   }
 
   async updateTrackLoudness(id, { trackGainDb, trackPeak, expectedRecordingVersion }) {
+    if (typeof expectedRecordingVersion !== 'string' || !expectedRecordingVersion.trim()) {
+      throw new Error('更新响度缺少有效的 expectedRecordingVersion。');
+    }
     return this.json(`/api/admin/catalog/tracks/${encodeURIComponent(id)}/loudness`, {
       method: 'PUT',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ trackGainDb, trackPeak, expectedRecordingVersion }),
     });
+  }
+
+  async listAiPlans() {
+    return this.json('/api/admin/ai/plans');
+  }
+
+  async getAdminLyricsSettings() {
+    return this.json('/api/admin/lyrics/settings');
   }
 
   async reconcileCatalog({ after = '', limit = 6, recoverSource = false } = {}) {
@@ -463,6 +474,11 @@ export class RemoteInstance {
     return this.json(`/api/tracks/${encodeURIComponent(trackId)}/lyrics/workspace`);
   }
 
+  async getLyricSources(trackId = '') {
+    const q = trackId ? `?trackId=${encodeURIComponent(trackId)}` : '';
+    return this.json(`/api/lyrics/sources${q}`);
+  }
+
   async rescrapeTrackLyrics(trackId, body = {}) {
     return this.json(`/api/tracks/${encodeURIComponent(trackId)}/lyrics/rescrape`, {
       method: 'POST',
@@ -478,6 +494,14 @@ export class RemoteInstance {
     if (source && source !== 'all') params.set('source', String(source));
     const query = params.toString();
     return this.json(`/api/tracks/${encodeURIComponent(trackId)}/lyrics/candidates${query ? `?${query}` : ''}`);
+  }
+
+  async inspectLyricCandidates(trackId, body) {
+    return this.json(`/api/tracks/${encodeURIComponent(trackId)}/lyrics/candidates/inspect`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body),
+    });
   }
 
   async applyLyricCandidate(trackId, body) {

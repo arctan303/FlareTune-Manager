@@ -1,7 +1,7 @@
-import { api, apiUpload, confirmDialog, coverSrc, coverThumbHtml, esc, formatDuration, sourceBadgeHtml, sourceLabel, toast } from './api.js';
+import { ICONS, api, apiUpload, confirmDialog, coverSrc, coverThumbHtml, esc, formatDuration, sourceBadgeHtml, sourceLabel, toast, withSpin } from './api.js';
 import { L } from './i18n.js';
 import { mountSingleEntityPicker } from './catalog-pickers.js';
-import { createTableColumns } from './table-columns.js';
+import { createTableColumns, preserveTableScroll, scrollTableToTop } from './table-columns.js';
 
 const GROUP_ID_PATTERN = /^art_grp_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/iu;
 
@@ -37,6 +37,7 @@ export function createEntityCatalogViews(app, renderCatalogTabs) {
     mergeRevision: 0,
     mergedGroupCount: 0,
     selectedArtistIds: new Set(),
+    selectedArtistMap: new Map(),
     albumSource: 'all',
     albumQ: '',
     albumPage: 0,
@@ -46,7 +47,7 @@ export function createEntityCatalogViews(app, renderCatalogTabs) {
     albumHasNext: false,
   };
 
-  async function loadArtists({ resetPage = false, keepSelection = false } = {}) {
+  async function loadArtists({ resetPage = false, keepSelection = false, scrollTop = false } = {}) {
     if (resetPage) state.artistPage = 0;
     const offset = state.artistPage * state.artistPageSize;
     const params = new URLSearchParams({
@@ -64,12 +65,21 @@ export function createEntityCatalogViews(app, renderCatalogTabs) {
     state.artistHasNext = data.nextOffset != null;
     state.mergeRevision = data.mergeRevision ?? 0;
     state.mergedGroupCount = data.mergedGroupCount ?? state.groups.length;
-    if (!keepSelection) state.selectedArtistIds.clear();
+    if (!keepSelection) {
+      state.selectedArtistIds.clear();
+      state.selectedArtistMap.clear();
+    } else {
+      for (const a of state.artists) {
+        if (state.selectedArtistIds.has(a.id)) state.selectedArtistMap.set(a.id, a);
+      }
+    }
 
     const opt = document.querySelector('#artist-merge-filter option[value="merged"]');
     if (opt) opt.textContent = L(`已合并总歌手（${state.mergedGroupCount} 组）`, `Artist Groups (${state.mergedGroupCount})`);
-    if (document.getElementById('artist-content')) renderArtistsBody();
-    else renderArtistsShell();
+    if (document.getElementById('artist-content')) {
+      renderArtistsBody();
+      if (scrollTop) scrollTableToTop(document.getElementById('artist-content'));
+    } else renderArtistsShell();
   }
 
   async function showArtists({ forceReload = false } = {}) {
@@ -759,7 +769,7 @@ export function createEntityCatalogViews(app, renderCatalogTabs) {
     const main = document.getElementById('main-content');
     main.innerHTML = `
       ${renderCatalogTabs('artists', `
-        <button type="button" id="artist-refresh-btn" class="btn btn-sm">${L('刷新', 'Refresh')}</button>
+        <button type="button" id="artist-refresh-btn" class="icon-btn icon-btn-outline" title="${esc(L('刷新列表', 'Refresh'))}" aria-label="${esc(L('刷新列表', 'Refresh'))}">${ICONS.refresh}</button>
         <button type="button" id="artist-create-btn" class="btn btn-primary btn-sm">${L('新建本地歌手', 'New Local Artist')}</button>
       `)}
       <div class="toolbar-stack">
@@ -776,7 +786,7 @@ export function createEntityCatalogViews(app, renderCatalogTabs) {
             <option value="merged" ${state.artistMerge === 'merged' ? 'selected' : ''}>${L(`已合并总歌手（${state.mergedGroupCount} 组）`, `Artist Groups (${state.mergedGroupCount})`)}</option>
             <option value="unmerged" ${state.artistMerge === 'unmerged' ? 'selected' : ''}>${L('未合并', 'Unmerged')}</option>
           </select>
-          <button type="button" id="artist-cols-btn" class="btn btn-sm" style="margin-left:auto">${L('列设置', 'Columns')}</button>
+          <button type="button" id="artist-cols-btn" class="icon-btn icon-btn-outline" style="margin-left:auto" title="${esc(L('自定义列宽与顺序', 'Customize columns'))}" aria-label="${esc(L('列设置', 'Columns'))}">${ICONS.columns}</button>
         </div>
       </div>
       <div id="artist-content"></div>
@@ -797,8 +807,8 @@ export function createEntityCatalogViews(app, renderCatalogTabs) {
       state.artistMerge = e.target.value;
       loadArtists({ resetPage: true }).catch((err) => toast(err.message, 'error'));
     });
-    document.getElementById('artist-refresh-btn')?.addEventListener('click', () => {
-      loadArtists({ keepSelection: true }).catch((err) => toast(err.message, 'error'));
+    document.getElementById('artist-refresh-btn')?.addEventListener('click', (e) => {
+      withSpin(e.currentTarget, () => loadArtists({ keepSelection: true })).catch((err) => toast(err.message, 'error'));
     });
     document.getElementById('artist-create-btn')?.addEventListener('click', () => openArtistDialog(null));
     document.getElementById('artist-cols-btn')?.addEventListener('click', () => artistCols.openConfigDialog(app, renderArtistsBody));
@@ -854,16 +864,18 @@ export function createEntityCatalogViews(app, renderCatalogTabs) {
     if (!box) return;
     const selectedCount = state.selectedArtistIds.size;
     const isMergedView = state.artistMerge === 'merged';
-    const chosenArtists = state.artists.filter((a) => state.selectedArtistIds.has(a.id));
+    const chosenArtists = [...state.selectedArtistIds].map((id) => state.selectedArtistMap.get(id) || state.artists.find((a) => a.id === id)).filter(Boolean);
     const hasGroupedSelection = chosenArtists.some((a) => a.merged || isGroupArtistId(a.id));
-    const checkAllHtml = `<input type="checkbox" id="artist-check-all" ${state.artists.length && selectedCount === state.artists.length ? 'checked' : ''} />`;
+    const allPageChecked = state.artists.length > 0 && state.artists.every((a) => state.selectedArtistIds.has(a.id));
+    const checkAllHtml = `<input type="checkbox" id="artist-check-all" ${allPageChecked ? 'checked' : ''} />`;
 
-    box.innerHTML = `
+    preserveTableScroll(box, () => {
+      box.innerHTML = `
       ${isMergedView ? renderMergedGroupsView() : `
       <div class="table-wrap">
         <table class="data-table data-table-resizable" id="cat-artists-table">
-          ${artistCols.renderColGroup({ hasCheck: true, actionWidth: 74 })}
-          <thead>${artistCols.renderHeaderCells({ checkAllHtml, actionWidth: 74 })}</thead>
+          ${artistCols.renderColGroup({ hasCheck: true, actionWidth: 48 })}
+          <thead>${artistCols.renderHeaderCells({ checkAllHtml, actionWidth: 48 })}</thead>
           <tbody>
             ${state.artists.length ? state.artists.map((a) => {
               const checked = state.selectedArtistIds.has(a.id);
@@ -871,7 +883,7 @@ export function createEntityCatalogViews(app, renderCatalogTabs) {
                 <tr data-aid="${esc(a.id)}" class="${checked ? 'selected' : ''}">
                   <td><input type="checkbox" class="artist-check" data-id="${esc(a.id)}" ${checked ? 'checked' : ''} /></td>
                   ${artistCols.renderRowCells(a)}
-                  <td class="sticky-col"><button type="button" class="btn btn-sm edit-artist-btn" data-id="${esc(a.id)}">${L('编辑', 'Edit')}</button></td>
+                  <td class="sticky-col"><button type="button" class="icon-btn icon-btn-row edit-artist-btn" data-id="${esc(a.id)}" title="${esc(L('编辑歌手', 'Edit Artist'))}" aria-label="${esc(L(`编辑 · ${a.name}`, `Edit · ${a.name}`))}">${ICONS.pencil}</button></td>
                 </tr>`;
             }).join('') : `<tr><td colspan="${artistCols.totalColSpan({ hasCheck: true, hasAction: true })}" class="empty-state">${L('暂无匹配歌手', 'No matching artists')}</td></tr>`}
           </tbody>
@@ -898,6 +910,7 @@ export function createEntityCatalogViews(app, renderCatalogTabs) {
           </div>
         </div>` : ''}
     `;
+    });
 
     artistCols.bindResize(document.getElementById('cat-artists-table'));
     document.getElementById('artist-page-size')?.addEventListener('change', (e) => {
@@ -905,28 +918,38 @@ export function createEntityCatalogViews(app, renderCatalogTabs) {
       loadArtists({ resetPage: true }).catch((err) => toast(err.message, 'error'));
     });
     document.getElementById('artist-prev-page')?.addEventListener('click', () => {
-      if (state.artistPage > 0) { state.artistPage -= 1; loadArtists().catch((err) => toast(err.message, 'error')); }
+      if (state.artistPage > 0) { state.artistPage -= 1; loadArtists({ keepSelection: true, scrollTop: true }).catch((err) => toast(err.message, 'error')); }
     });
     document.getElementById('artist-next-page')?.addEventListener('click', () => {
-      if (state.artistHasNext) { state.artistPage += 1; loadArtists().catch((err) => toast(err.message, 'error')); }
+      if (state.artistHasNext) { state.artistPage += 1; loadArtists({ keepSelection: true, scrollTop: true }).catch((err) => toast(err.message, 'error')); }
     });
+    const setArtistSelected = (artist, checked) => {
+      if (!artist) return;
+      if (checked) {
+        state.selectedArtistIds.add(artist.id);
+        state.selectedArtistMap.set(artist.id, artist);
+      } else {
+        state.selectedArtistIds.delete(artist.id);
+        state.selectedArtistMap.delete(artist.id);
+      }
+    };
     document.getElementById('artist-check-all')?.addEventListener('change', (e) => {
-      if (e.target.checked) state.artists.forEach((a) => state.selectedArtistIds.add(a.id));
-      else state.selectedArtistIds.clear();
+      state.artists.forEach((a) => setArtistSelected(a, e.target.checked));
       renderArtistsBody();
     });
     document.getElementById('artist-clear-sel')?.addEventListener('click', () => {
       state.selectedArtistIds.clear();
+      state.selectedArtistMap.clear();
       renderArtistsBody();
     });
     document.getElementById('artist-merge-btn')?.addEventListener('click', () => {
-      const chosen = state.artists.filter((a) => state.selectedArtistIds.has(a.id));
+      const chosen = [...state.selectedArtistIds].map((id) => state.selectedArtistMap.get(id) || state.artists.find((a) => a.id === id)).filter(Boolean);
       openCreateGroupDialog(chosen);
     });
     box.querySelectorAll('.artist-check').forEach((cb) => cb.addEventListener('click', (e) => {
       e.stopPropagation();
-      if (cb.checked) state.selectedArtistIds.add(cb.dataset.id);
-      else state.selectedArtistIds.delete(cb.dataset.id);
+      const artist = state.artists.find((a) => a.id === cb.dataset.id);
+      setArtistSelected(artist || { id: cb.dataset.id }, cb.checked);
       renderArtistsBody();
     }));
     box.querySelectorAll('.manage-group-btn').forEach((btn) => btn.addEventListener('click', (e) => {
@@ -953,13 +976,13 @@ export function createEntityCatalogViews(app, renderCatalogTabs) {
     }));
     box.querySelectorAll('tr[data-aid]').forEach((tr) => tr.addEventListener('click', () => {
       const id = tr.dataset.aid;
-      if (state.selectedArtistIds.has(id)) state.selectedArtistIds.delete(id);
-      else state.selectedArtistIds.add(id);
+      const artist = state.artists.find((a) => a.id === id);
+      setArtistSelected(artist || { id }, !state.selectedArtistIds.has(id));
       renderArtistsBody();
     }));
   }
 
-  async function loadAlbums({ resetPage = false } = {}) {
+  async function loadAlbums({ resetPage = false, scrollTop = false } = {}) {
     if (resetPage) state.albumPage = 0;
     const offset = state.albumPage * state.albumPageSize;
     const params = new URLSearchParams({ source: state.albumSource, offset: String(offset), limit: String(state.albumPageSize) });
@@ -968,8 +991,10 @@ export function createEntityCatalogViews(app, renderCatalogTabs) {
     state.albums = data.albums || [];
     state.albumLoaded = true;
     state.albumHasNext = data.nextOffset != null;
-    if (document.getElementById('album-content')) renderAlbumsBody();
-    else renderAlbumsShell();
+    if (document.getElementById('album-content')) {
+      renderAlbumsBody();
+      if (scrollTop) scrollTableToTop(document.getElementById('album-content'));
+    } else renderAlbumsShell();
   }
 
   async function showAlbums({ forceReload = false } = {}) {
@@ -1123,7 +1148,7 @@ export function createEntityCatalogViews(app, renderCatalogTabs) {
     const main = document.getElementById('main-content');
     main.innerHTML = `
       ${renderCatalogTabs('albums', `
-        <button type="button" id="album-refresh-btn" class="btn btn-sm">${L('刷新', 'Refresh')}</button>
+        <button type="button" id="album-refresh-btn" class="icon-btn icon-btn-outline" title="${esc(L('刷新列表', 'Refresh'))}" aria-label="${esc(L('刷新列表', 'Refresh'))}">${ICONS.refresh}</button>
         <button type="button" id="album-create-btn" class="btn btn-primary btn-sm">${L('新建本地专辑', 'New Local Album')}</button>
       `)}
       <div class="toolbar-stack">
@@ -1135,7 +1160,7 @@ export function createEntityCatalogViews(app, renderCatalogTabs) {
             <button type="button" class="seg-btn ${state.albumSource === 'all' ? 'active' : ''}" data-bsrc="all">${L('全部', 'All')}</button>
             ${getSources().map((s) => `<button type="button" class="seg-btn ${state.albumSource === s.id ? 'active' : ''}" data-bsrc="${esc(s.id)}">${esc(sourceLabel(s.id))}${s.enabled === false ? L('（已停用）', ' (Disabled)') : ''}</button>`).join('')}
           </div>
-          <button type="button" id="album-cols-btn" class="btn btn-sm" style="margin-left:auto">${L('列设置', 'Columns')}</button>
+          <button type="button" id="album-cols-btn" class="icon-btn icon-btn-outline" style="margin-left:auto" title="${esc(L('自定义列宽与顺序', 'Customize columns'))}" aria-label="${esc(L('列设置', 'Columns'))}">${ICONS.columns}</button>
         </div>
       </div>
       <div id="album-content"></div>
@@ -1152,8 +1177,8 @@ export function createEntityCatalogViews(app, renderCatalogTabs) {
       main.querySelectorAll('[data-bsrc]').forEach((b) => b.classList.toggle('active', b === btn));
       loadAlbums({ resetPage: true }).catch((err) => toast(err.message, 'error'));
     }));
-    document.getElementById('album-refresh-btn')?.addEventListener('click', () => {
-      loadAlbums().catch((err) => toast(err.message, 'error'));
+    document.getElementById('album-refresh-btn')?.addEventListener('click', (e) => {
+      withSpin(e.currentTarget, () => loadAlbums()).catch((err) => toast(err.message, 'error'));
     });
     document.getElementById('album-create-btn')?.addEventListener('click', () => openAlbumDialog(null));
     document.getElementById('album-cols-btn')?.addEventListener('click', () => albumCols.openConfigDialog(app, renderAlbumsBody));
@@ -1205,16 +1230,17 @@ export function createEntityCatalogViews(app, renderCatalogTabs) {
   function renderAlbumsBody() {
     const box = document.getElementById('album-content');
     if (!box) return;
-    box.innerHTML = `
+    preserveTableScroll(box, () => {
+      box.innerHTML = `
       <div class="table-wrap">
         <table class="data-table data-table-resizable" id="cat-albums-table">
-          ${albumCols.renderColGroup({ hasCheck: false, actionWidth: 74 })}
-          <thead>${albumCols.renderHeaderCells({ checkAllHtml: '', actionWidth: 74 })}</thead>
+          ${albumCols.renderColGroup({ hasCheck: false, actionWidth: 48 })}
+          <thead>${albumCols.renderHeaderCells({ checkAllHtml: '', actionWidth: 48 })}</thead>
           <tbody>
             ${state.albums.length ? state.albums.map((a) => `
                 <tr data-albid="${esc(a.id)}">
                   ${albumCols.renderRowCells(a)}
-                  <td class="sticky-col"><button type="button" class="btn btn-sm edit-album-btn" data-id="${esc(a.id)}">${L('编辑', 'Edit')}</button></td>
+                  <td class="sticky-col"><button type="button" class="icon-btn icon-btn-row edit-album-btn" data-id="${esc(a.id)}" title="${esc(L('编辑专辑', 'Edit Album'))}" aria-label="${esc(L(`编辑 · ${a.title}`, `Edit · ${a.title}`))}">${ICONS.pencil}</button></td>
                 </tr>`).join('') : `<tr><td colspan="${albumCols.totalColSpan({ hasCheck: false, hasAction: true })}" class="empty-state">${L('暂无匹配专辑', 'No matching albums')}</td></tr>`}
           </tbody>
         </table>
@@ -1231,6 +1257,7 @@ export function createEntityCatalogViews(app, renderCatalogTabs) {
         </div>
       </div>
     `;
+    });
 
     albumCols.bindResize(document.getElementById('cat-albums-table'));
     document.getElementById('album-page-size')?.addEventListener('change', (e) => {
@@ -1238,10 +1265,10 @@ export function createEntityCatalogViews(app, renderCatalogTabs) {
       loadAlbums({ resetPage: true }).catch((err) => toast(err.message, 'error'));
     });
     document.getElementById('album-prev-page')?.addEventListener('click', () => {
-      if (state.albumPage > 0) { state.albumPage -= 1; loadAlbums().catch((err) => toast(err.message, 'error')); }
+      if (state.albumPage > 0) { state.albumPage -= 1; loadAlbums({ scrollTop: true }).catch((err) => toast(err.message, 'error')); }
     });
     document.getElementById('album-next-page')?.addEventListener('click', () => {
-      if (state.albumHasNext) { state.albumPage += 1; loadAlbums().catch((err) => toast(err.message, 'error')); }
+      if (state.albumHasNext) { state.albumPage += 1; loadAlbums({ scrollTop: true }).catch((err) => toast(err.message, 'error')); }
     });
     box.querySelectorAll('.edit-album-btn').forEach((btn) => btn.addEventListener('click', (e) => {
       e.stopPropagation();
@@ -1254,6 +1281,7 @@ export function createEntityCatalogViews(app, renderCatalogTabs) {
     reset() {
       state.artists = [];
       state.mergedGroups = [];
+      state.groups = [];
       state.artistLoaded = false;
       state.artistSource = 'all';
       state.artistMerge = 'all';
@@ -1265,6 +1293,7 @@ export function createEntityCatalogViews(app, renderCatalogTabs) {
       state.albumQ = '';
       state.albumPage = 0;
       state.selectedArtistIds.clear();
+      state.selectedArtistMap.clear();
     },
     showArtists,
     showAlbums,
